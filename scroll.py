@@ -35,7 +35,7 @@ TARGET_BOOT_VPU = 10
 INSTANCE_DISPLAY_NAME = "scroll-ampere-ubuntu"
 
 MAX_WINDOW_HOURS = 5.5
-BASE_WAIT_SECONDS = 32
+BASE_WAIT_SECONDS = 47
 MAX_ADAPTIVE_WAIT_SECONDS = 75
 JITTER_MIN = -4
 JITTER_MAX = 6
@@ -369,6 +369,30 @@ def discover_ubuntu_arm_image(compute_client: Any, compartment_id: str) -> tuple
     return chosen.id, chosen.display_name
 
 
+def check_ad_capacity(compute_client: Any, compartment_id: str, ad_name: str) -> str:
+    """Consulta liviana de capacidad por AD antes de llamar a launch_instance."""
+    import oci
+
+    shape_req = oci.core.models.CreateCapacityReportShapeAvailabilityDetails(
+        instance_shape=TARGET_SHAPE,
+        instance_shape_config=oci.core.models.CapacityReportInstanceShapeConfig(
+            ocpus=TARGET_OCPUS,
+            memory_in_gbs=TARGET_MEMORY_GB,
+        ),
+    )
+    report = compute_client.create_compute_capacity_report(
+        oci.core.models.CreateComputeCapacityReportDetails(
+            compartment_id=compartment_id,
+            availability_domain=ad_name,
+            shape_availabilities=[shape_req],
+        )
+    ).data
+    availabilities = report.shape_availabilities or []
+    if not availabilities:
+        return "UNKNOWN"
+    return str(availabilities[0].availability_status or "UNKNOWN").upper()
+
+
 def run(max_hours_override: float | None = None, check_only: bool = False) -> int:
     import oci
 
@@ -381,7 +405,11 @@ def run(max_hours_override: float | None = None, check_only: bool = False) -> in
     status_pub = StatusPublisher()
 
     identity_client = oci.identity.IdentityClient(cfg)
-    compute_client = oci.core.ComputeClient(cfg)
+    compute_client = oci.core.ComputeClient(
+        cfg,
+        retry_strategy=oci.retry.NoneRetryStrategy(),
+        circuit_breaker_strategy=oci.circuit_breaker.NoCircuitBreakerStrategy(),
+    )
     vnet_client = oci.core.VirtualNetworkClient(cfg)
 
     # 1. Idempotencia: comprobar si ya existe una instancia ARM en la cuenta
@@ -421,68 +449,101 @@ def run(max_hours_override: float | None = None, check_only: bool = False) -> in
     )
 
     if check_only:
+        cap_statuses = [f"{short_ad_name(a)}={check_ad_capacity(compute_client, compartment_id, a)}" for a in ads]
+        log(f"Capacity report (--check-only): {', '.join(cap_statuses)}", "OK")
         log("Modo --check-only completado sin lanzar instancia.", "OK")
         return 0
 
-    # 3. Bucle de búsqueda rotando todos los ADs con auto-ajuste anti-429
+    # 3. Bucle de búsqueda rotando ADs con gate CapacityReport y auto-ajuste anti-429
     deadline = time.monotonic() + (effective_hours * 3600.0)
+    active_ads = list(ads)
     attempts = 0
     rate_limits_429 = 0
     ad_index = 0
     current_base_wait = BASE_WAIT_SECONDS
     rate_limit_wait = 120
-    last_ad_short = short_ad_name(ads[0])
+    last_ad_short = short_ad_name(active_ads[0])
 
     status_pub.publish(
         state="SEARCHING",
         run_attempts=0,
         rate_limits_429=0,
         last_ad=last_ad_short,
-        last_result="Iniciando ciclo de búsqueda...",
+        last_result="Iniciando ciclo de búsqueda (CapacityReport gate)...",
         pace_seconds=current_base_wait,
         remaining_minutes=int(effective_hours * 60),
         window_hours=effective_hours,
     )
 
-    while time.monotonic() < deadline:
-        ad_name = ads[ad_index % len(ads)]
+    while time.monotonic() < deadline and active_ads:
+        ad_name = active_ads[ad_index % len(active_ads)]
         ad_short = short_ad_name(ad_name)
         last_ad_short = ad_short
         ad_index += 1
         attempts += 1
         rem_min = max(0, int((deadline - time.monotonic()) / 60))
 
-        launch_details = oci.core.models.LaunchInstanceDetails(
-            availability_domain=ad_name,
-            compartment_id=compartment_id,
-            display_name=INSTANCE_DISPLAY_NAME,
-            shape=TARGET_SHAPE,
-            shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-                ocpus=TARGET_OCPUS,
-                memory_in_gbs=TARGET_MEMORY_GB,
-            ),
-            source_details=oci.core.models.InstanceSourceViaImageDetails(
-                source_type="image",
-                image_id=image_id,
-                boot_volume_size_in_gbs=TARGET_BOOT_GB,
-                boot_volume_vpus_per_gb=TARGET_BOOT_VPU,
-            ),
-            create_vnic_details=oci.core.models.CreateVnicDetails(
-                subnet_id=subnet_id,
-                assign_public_ip=True,
-                assign_private_dns_record=True,
-            ),
-            is_pv_encryption_in_transit_enabled=True,
-            metadata={"ssh_authorized_keys": ssh_pub_key},
-            instance_options=oci.core.models.InstanceOptions(
-                are_legacy_imds_endpoints_disabled=True
-            ),
-            availability_config=oci.core.models.LaunchInstanceAvailabilityConfigDetails(
-                recovery_action="RESTORE_INSTANCE"
-            ),
-        )
-
         try:
+            # Gate liviano de solo lectura antes de llamar a launch_instance
+            cap_status = check_ad_capacity(compute_client, compartment_id, ad_name)
+
+            if cap_status == "HARDWARE_NOT_SUPPORTED":
+                log(f"{ad_short} reporta HARDWARE_NOT_SUPPORTED para {TARGET_SHAPE}; se excluye de la rotación.", "WARN")
+                active_ads = [a for a in active_ads if a != ad_name]
+                continue
+
+            if cap_status == "OUT_OF_HOST_CAPACITY":
+                rate_limit_wait = 120
+                wait_s = max(30, current_base_wait + random.randint(JITTER_MIN, JITTER_MAX))
+                log(
+                    f"Intento #{attempts} en {ad_short}: sin capacidad (CapacityReport). Próximo intento en {wait_s}s (restan {rem_min} min).",
+                    "WARN",
+                )
+                if attempts == 1 or attempts % 5 == 0:
+                    status_pub.publish(
+                        state="SEARCHING",
+                        run_attempts=attempts,
+                        rate_limits_429=rate_limits_429,
+                        last_ad=ad_short,
+                        last_result="Sin capacidad disponible (CapacityReport)",
+                        pace_seconds=current_base_wait,
+                        remaining_minutes=rem_min,
+                        window_hours=effective_hours,
+                    )
+                remaining_s = deadline - time.monotonic()
+                if remaining_s <= 0:
+                    break
+                time.sleep(min(wait_s, remaining_s))
+                continue
+
+            # Solo cuando CapacityReport indica AVAILABLE (o UNKNOWN) intentamos launch_instance
+            log(f"Intento #{attempts} en {ad_short}: CapacityReport={cap_status}. Lanzando instancia...", "OK")
+            launch_details = oci.core.models.LaunchInstanceDetails(
+                availability_domain=ad_name,
+                compartment_id=compartment_id,
+                display_name=INSTANCE_DISPLAY_NAME,
+                shape=TARGET_SHAPE,
+                shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+                    ocpus=TARGET_OCPUS,
+                    memory_in_gbs=TARGET_MEMORY_GB,
+                ),
+                source_details=oci.core.models.InstanceSourceViaImageDetails(
+                    source_type="image",
+                    image_id=image_id,
+                    boot_volume_size_in_gbs=TARGET_BOOT_GB,
+                    boot_volume_vpus_per_gb=TARGET_BOOT_VPU,
+                ),
+                create_vnic_details=oci.core.models.CreateVnicDetails(
+                    subnet_id=subnet_id,
+                    assign_public_ip=True,
+                    assign_private_dns_record=True,
+                ),
+                metadata={"ssh_authorized_keys": ssh_pub_key},
+                instance_options=oci.core.models.InstanceOptions(
+                    are_legacy_imds_endpoints_disabled=True
+                ),
+            )
+
             created = compute_client.launch_instance(launch_details).data
             register_secret(created.id)
             log(
@@ -516,9 +577,9 @@ def run(max_hours_override: float | None = None, check_only: bool = False) -> in
 
             if "out of host capacity" in msg_lower or "out of capacity" in msg_lower:
                 rate_limit_wait = 120
-                wait_s = max(25, current_base_wait + random.randint(JITTER_MIN, JITTER_MAX))
+                wait_s = max(30, current_base_wait + random.randint(JITTER_MIN, JITTER_MAX))
                 log(
-                    f"Intento #{attempts} en {ad_short}: sin capacidad disponible. Próximo intento en {wait_s}s (restan {rem_min} min).",
+                    f"Intento #{attempts} en {ad_short}: sin capacidad al lanzar (Out of host capacity). Próximo en {wait_s}s (restan {rem_min} min).",
                     "WARN",
                 )
                 if attempts == 1 or attempts % 5 == 0:
@@ -560,12 +621,12 @@ def run(max_hours_override: float | None = None, check_only: bool = False) -> in
                 time.sleep(min(rate_limit_wait, remaining_s))
                 rate_limit_wait = min(300, rate_limit_wait + 60)
 
-            elif "limitexceeded" in code_lower or "limit" in msg_lower:
+            elif code_lower in ("limitexceeded", "quotaexceeded"):
                 existing_now = find_existing_arm_instance(compute_client, compartment_id)
                 if existing_now is not None:
                     found_ad = short_ad_name(existing_now.availability_domain or "")
                     log(
-                        f"Instancia {TARGET_SHAPE} detectada tras límite ({found_ad}). Finalizando limpio.",
+                        f"Instancia {TARGET_SHAPE} detectada tras {code} ({found_ad}). Finalizando limpio.",
                         "OK",
                     )
                     status_pub.publish(
@@ -579,21 +640,21 @@ def run(max_hours_override: float | None = None, check_only: bool = False) -> in
                         window_hours=effective_hours,
                     )
                     return 0
-                log(f"Detenido por límite de servicio ({exc.status} {code}): {msg_raw}", "ERR")
+                log(f"Detenido por límite/cuota ({exc.status} {code}): {msg_raw}", "ERR")
                 status_pub.publish(
                     state="ERROR",
                     run_attempts=attempts,
                     rate_limits_429=rate_limits_429,
                     last_ad=ad_short,
-                    last_result=f"Límite de servicio ({exc.status} {code})",
+                    last_result=f"Límite/cuota ({exc.status} {code})",
                     pace_seconds=current_base_wait,
                     remaining_minutes=rem_min,
                     window_hours=effective_hours,
                 )
                 return 1
 
-            elif exc.status in (401, 404):
-                log(f"Error de autenticación o recurso ({exc.status} {code}): {msg_raw}", "ERR")
+            elif exc.status in (401, 404) or code_lower == "invalidparameter":
+                log(f"Error no reintentable ({exc.status} {code}): {msg_raw}", "ERR")
                 status_pub.publish(
                     state="ERROR",
                     run_attempts=attempts,

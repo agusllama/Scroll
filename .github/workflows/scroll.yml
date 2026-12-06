@@ -2,7 +2,7 @@ name: Scroll Oracle Always Free Provisioner
 
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '17 */6 * * *'
   workflow_dispatch:
     inputs:
       max_hours:
