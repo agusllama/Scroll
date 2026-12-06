@@ -209,6 +209,101 @@ def send_webhook_notification(message: str) -> None:
         log("No se pudo entregar notificación webhook por error de red.", "WARN")
 
 
+class StatusPublisher:
+    """Publica métricas numéricas sanitizadas en status.json (rama gh-pages) sin exponer secretos."""
+
+    def __init__(self) -> None:
+        self.token = os.environ.get("GITHUB_TOKEN", "").strip()
+        self.repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+        self.run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+        self.branch = "gh-pages"
+        self.path = "status.json"
+        self.enabled = bool(self.token and self.repo)
+        self.file_sha: str | None = None
+        self.previous_total_attempts = 0
+        self.run_started_at = datetime.now(timezone.utc).isoformat()
+        if self.token:
+            register_secret(self.token)
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "Scroll-Status-Publisher/1.0",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+
+    def load_previous(self) -> None:
+        if not self.enabled:
+            return
+        url = f"https://api.github.com/repos/{self.repo}/contents/{self.path}?ref={self.branch}"
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                self.file_sha = data.get("sha")
+                raw = base64.b64decode(data.get("content", "")).decode("utf-8")
+                prev = json.loads(raw)
+                self.previous_total_attempts = max(0, int(prev.get("total_attempts", 0)))
+        except Exception:
+            pass
+
+    def publish(
+        self,
+        *,
+        state: str,
+        run_attempts: int,
+        rate_limits_429: int,
+        last_ad: str,
+        last_result: str,
+        pace_seconds: int,
+        remaining_minutes: int,
+        window_hours: float,
+    ) -> None:
+        if not self.enabled:
+            return
+        payload = {
+            "state": sanitize_text(state),
+            "run_id": self.run_id,
+            "run_attempts": int(run_attempts),
+            "total_attempts": int(self.previous_total_attempts + run_attempts),
+            "rate_limits_429": int(rate_limits_429),
+            "last_ad": sanitize_text(last_ad),
+            "last_result": sanitize_text(last_result),
+            "pace_seconds": int(pace_seconds),
+            "remaining_minutes": max(0, int(remaining_minutes)),
+            "window_hours": round(float(window_hours), 2),
+            "specs": f"{int(TARGET_OCPUS)} OCPU / {int(TARGET_MEMORY_GB)} GB RAM / {TARGET_BOOT_GB} GB SSD / Ubuntu 24.04 ARM64",
+            "run_started_at_utc": self.run_started_at,
+            "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        content_b64 = base64.b64encode(
+            (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        ).decode("ascii")
+        body: dict[str, Any] = {
+            "message": f"chore(status): {state} (#{run_attempts})",
+            "content": content_b64,
+            "branch": self.branch,
+        }
+        if self.file_sha:
+            body["sha"] = self.file_sha
+        url = f"https://api.github.com/repos/{self.repo}/contents/{self.path}"
+        req = urllib.request.Request(
+            url, data=json.dumps(body).encode("utf-8"), headers=self._headers(), method="PUT"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+                self.file_sha = res.get("content", {}).get("sha", self.file_sha)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 409:
+                # Re-sync SHA on conflict and skip until next cycle
+                self.load_previous()
+        except Exception:
+            pass
+
+
 def ensure_public_subnet(vnet_client: Any, compartment_id: str) -> str:
     """Retorna el OCID de una subnet pública existente o crea VCN + IGW + Route Table + Subnet pública."""
     import oci
@@ -320,6 +415,10 @@ def run(max_hours_override: float | None = None, check_only: bool = False) -> in
     compartment_id = cfg["tenancy"]
     ssh_pub_key = str(bundle["ssh_pub"]).strip()
 
+    status_pub = StatusPublisher()
+    if not check_only:
+        status_pub.load_previous()
+
     identity_client = oci.identity.IdentityClient(cfg)
     compute_client = oci.core.ComputeClient(cfg)
     vnet_client = oci.core.VirtualNetworkClient(cfg)
@@ -332,6 +431,17 @@ def run(max_hours_override: float | None = None, check_only: bool = False) -> in
             f"Idempotencia: ya existe una instancia {TARGET_SHAPE} en estado {existing.lifecycle_state} ({ad_short}). Finalizando sin duplicar.",
             "OK",
         )
+        if not check_only:
+            status_pub.publish(
+                state="ALREADY_EXISTS",
+                run_attempts=0,
+                rate_limits_429=0,
+                last_ad=ad_short,
+                last_result=f"Instancia activa ({existing.lifecycle_state})",
+                pace_seconds=BASE_WAIT_SECONDS,
+                remaining_minutes=0,
+                window_hours=effective_hours,
+            )
         return 0
 
     # 2. Autodescubrir Availability Domains, imagen Ubuntu 24.04 ARM y subnet pública
@@ -356,13 +466,27 @@ def run(max_hours_override: float | None = None, check_only: bool = False) -> in
     # 3. Bucle de búsqueda rotando todos los ADs con auto-ajuste anti-429
     deadline = time.monotonic() + (effective_hours * 3600.0)
     attempts = 0
+    rate_limits_429 = 0
     ad_index = 0
     current_base_wait = BASE_WAIT_SECONDS
     rate_limit_wait = 120
+    last_ad_short = short_ad_name(ads[0])
+
+    status_pub.publish(
+        state="SEARCHING",
+        run_attempts=0,
+        rate_limits_429=0,
+        last_ad=last_ad_short,
+        last_result="Iniciando ciclo de búsqueda...",
+        pace_seconds=current_base_wait,
+        remaining_minutes=int(effective_hours * 60),
+        window_hours=effective_hours,
+    )
 
     while time.monotonic() < deadline:
         ad_name = ads[ad_index % len(ads)]
         ad_short = short_ad_name(ad_name)
+        last_ad_short = ad_short
         ad_index += 1
         attempts += 1
         rem_min = max(0, int((deadline - time.monotonic()) / 60))
@@ -406,6 +530,16 @@ def run(max_hours_override: float | None = None, check_only: bool = False) -> in
                 "Revisá la IP pública de forma privada en Oracle Cloud Console (omitida en logs públicos por seguridad).",
                 "OK",
             )
+            status_pub.publish(
+                state="FOUND",
+                run_attempts=attempts,
+                rate_limits_429=rate_limits_429,
+                last_ad=ad_short,
+                last_result=f"VPS creada con éxito en {ad_short} (consultá la IP en Oracle Cloud Console)",
+                pace_seconds=current_base_wait,
+                remaining_minutes=0,
+                window_hours=effective_hours,
+            )
             send_webhook_notification(
                 f"Scroll: VPS Oracle Always Free creada con éxito en {ad_short} "
                 f"({int(TARGET_OCPUS)} OCPU / {int(TARGET_MEMORY_GB)} GB RAM / {TARGET_BOOT_GB} GB SSD, Ubuntu 24.04 ARM64) "
@@ -426,16 +560,38 @@ def run(max_hours_override: float | None = None, check_only: bool = False) -> in
                     f"Intento #{attempts} en {ad_short}: sin capacidad disponible. Próximo intento en {wait_s}s (restan {rem_min} min).",
                     "WARN",
                 )
+                if attempts == 1 or attempts % 3 == 0:
+                    status_pub.publish(
+                        state="SEARCHING",
+                        run_attempts=attempts,
+                        rate_limits_429=rate_limits_429,
+                        last_ad=ad_short,
+                        last_result="Sin capacidad disponible (Out of host capacity)",
+                        pace_seconds=current_base_wait,
+                        remaining_minutes=rem_min,
+                        window_hours=effective_hours,
+                    )
                 remaining_s = deadline - time.monotonic()
                 if remaining_s <= 0:
                     break
                 time.sleep(min(wait_s, remaining_s))
 
             elif exc.status == 429 or "toomanyrequests" in code_lower:
+                rate_limits_429 += 1
                 current_base_wait = min(MAX_ADAPTIVE_WAIT_SECONDS, current_base_wait + 15)
                 log(
                     f"Intento #{attempts} en {ad_short}: 429 TooManyRequests. Pausa de {rate_limit_wait}s y ritmo ajustado a ~{current_base_wait}s.",
                     "WARN",
+                )
+                status_pub.publish(
+                    state="SEARCHING",
+                    run_attempts=attempts,
+                    rate_limits_429=rate_limits_429,
+                    last_ad=ad_short,
+                    last_result=f"429 TooManyRequests (ritmo ajustado a ~{current_base_wait}s)",
+                    pace_seconds=current_base_wait,
+                    remaining_minutes=rem_min,
+                    window_hours=effective_hours,
                 )
                 remaining_s = deadline - time.monotonic()
                 if remaining_s <= 0:
@@ -446,16 +602,47 @@ def run(max_hours_override: float | None = None, check_only: bool = False) -> in
             elif "limitexceeded" in code_lower or "limit" in msg_lower:
                 existing_now = find_existing_arm_instance(compute_client, compartment_id)
                 if existing_now is not None:
+                    found_ad = short_ad_name(existing_now.availability_domain or "")
                     log(
-                        f"Instancia {TARGET_SHAPE} detectada tras límite ({short_ad_name(existing_now.availability_domain or '')}). Finalizando limpio.",
+                        f"Instancia {TARGET_SHAPE} detectada tras límite ({found_ad}). Finalizando limpio.",
                         "OK",
+                    )
+                    status_pub.publish(
+                        state="FOUND",
+                        run_attempts=attempts,
+                        rate_limits_429=rate_limits_429,
+                        last_ad=found_ad,
+                        last_result=f"VPS detectada activa en {found_ad}",
+                        pace_seconds=current_base_wait,
+                        remaining_minutes=0,
+                        window_hours=effective_hours,
                     )
                     return 0
                 log(f"Detenido por límite de servicio ({exc.status} {code}): {msg_raw}", "ERR")
+                status_pub.publish(
+                    state="ERROR",
+                    run_attempts=attempts,
+                    rate_limits_429=rate_limits_429,
+                    last_ad=ad_short,
+                    last_result=f"Límite de servicio ({exc.status} {code})",
+                    pace_seconds=current_base_wait,
+                    remaining_minutes=rem_min,
+                    window_hours=effective_hours,
+                )
                 return 1
 
             elif exc.status in (401, 404):
                 log(f"Error de autenticación o recurso ({exc.status} {code}): {msg_raw}", "ERR")
+                status_pub.publish(
+                    state="ERROR",
+                    run_attempts=attempts,
+                    rate_limits_429=rate_limits_429,
+                    last_ad=ad_short,
+                    last_result=f"Error {exc.status} ({code})",
+                    pace_seconds=current_base_wait,
+                    remaining_minutes=rem_min,
+                    window_hours=effective_hours,
+                )
                 return 1
 
             else:
@@ -476,6 +663,16 @@ def run(max_hours_override: float | None = None, check_only: bool = False) -> in
                 break
             time.sleep(min(60, remaining_s))
 
+    status_pub.publish(
+        state="WAITING_NEXT_CYCLE",
+        run_attempts=attempts,
+        rate_limits_429=rate_limits_429,
+        last_ad=last_ad_short,
+        last_result=f"Ciclo completado ({attempts} intentos sin cupo). Próximo ciclo automático en breve.",
+        pace_seconds=current_base_wait,
+        remaining_minutes=0,
+        window_hours=effective_hours,
+    )
     log(
         f"Ventana de {effective_hours:.2f}h finalizada tras {attempts} intentos sin cupo libre. "
         "El próximo ciclo programado retomará automáticamente.",

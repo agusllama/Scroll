@@ -21,6 +21,10 @@ Provisionador automático, idempotente y blindado para repositorio público de G
 - **Clave privada solo en memoria:** la clave PEM se carga mediante `key_content` en el SDK oficial `oci`, sin escribir archivos `.pem` en disco.
 - **Doble capa anti-fugas:** registro dinámico de `::add-mask::` + filtro regex que sanitiza OCIDs, direcciones IPv4/IPv6, claves SSH, bloques PEM, fingerprints, URLs y emails. Al crear la instancia, **no se imprime la IP pública** en los logs.
 
+## Monitor en vivo
+
+- **Dashboard público (solo métricas numéricas):** https://agusllama.github.io/Scroll/
+
 ## Secrets requeridos
 
 Configurar en **Settings → Secrets and variables → Actions**:
