@@ -1,0 +1,51 @@
+name: Scroll Oracle Always Free Provisioner
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      max_hours:
+        description: 'Duración máxima en horas (máx. 5.5)'
+        required: false
+        default: '5.5'
+
+permissions: {}
+
+concurrency:
+  group: scroll-oci-provisioner
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    if: github.repository == 'agusllama/Scroll'
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install OCI SDK
+        run: python -m pip install --no-cache-dir -r requirements.txt
+
+      - name: Run Scroll provisioner
+        env:
+          OCI_BUNDLE: ${{ secrets.OCI_BUNDLE }}
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+          DISPATCH_MAX_HOURS: ${{ inputs.max_hours }}
+        run: |
+          if [ -n "$DISPATCH_MAX_HOURS" ]; then
+            python -u scroll.py --max-hours "$DISPATCH_MAX_HOURS"
+          else
+            python -u scroll.py
+          fi
