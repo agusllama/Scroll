@@ -23,7 +23,7 @@ Provisionador automático, idempotente y blindado para repositorio público de G
 
 ## Monitor en vivo
 
-- **Dashboard público (solo métricas numéricas):** https://agusllama.github.io/Scroll/
+- **Dashboard público en Cloudflare Workers (solo métricas numéricas):** https://scroll-status.agusllama1.workers.dev
 
 ## Secrets requeridos
 
@@ -33,3 +33,5 @@ Configurar en **Settings → Secrets and variables → Actions**:
 | --- | --- | --- |
 | `OCI_BUNDLE` | Sí | JSON codificado en Base64 con `user`, `fingerprint`, `tenancy`, `region`, `key_pem`, `ssh_pub` y `hours` opcional. |
 | `NOTIFY_WEBHOOK_URL` | No | Webhook privado (Discord / Slack) para recibir aviso cuando se cree la instancia (sin exponer secretos en logs). |
+| `STATUS_PUSH_URL` | No | Endpoint privado (`POST /update`) del Cloudflare Worker de monitoreo. |
+| `STATUS_PUSH_TOKEN` | No | Token Bearer secreto para autenticar el envío de contadores al Worker. |

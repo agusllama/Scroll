@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 345
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Checkout repository
@@ -42,7 +42,8 @@ jobs:
         env:
           OCI_BUNDLE: ${{ secrets.OCI_BUNDLE }}
           NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STATUS_PUSH_URL: ${{ secrets.STATUS_PUSH_URL }}
+          STATUS_PUSH_TOKEN: ${{ secrets.STATUS_PUSH_TOKEN }}
           DISPATCH_MAX_HOURS: ${{ inputs.max_hours }}
         run: |
           if [ -n "$DISPATCH_MAX_HOURS" ]; then
