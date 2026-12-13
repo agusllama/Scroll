@@ -9,6 +9,15 @@ on:
         description: 'Duración máxima en horas (máx. 5.5)'
         required: false
         default: '5.5'
+      mode:
+        description: 'Estrategia de búsqueda (cascade, primary-only, fallback-only)'
+        required: false
+        default: 'cascade'
+        type: choice
+        options:
+          - cascade
+          - primary-only
+          - fallback-only
 
 permissions: {}
 
@@ -45,9 +54,13 @@ jobs:
           STATUS_PUSH_URL: ${{ secrets.STATUS_PUSH_URL }}
           STATUS_PUSH_TOKEN: ${{ secrets.STATUS_PUSH_TOKEN }}
           DISPATCH_MAX_HOURS: ${{ inputs.max_hours }}
+          DISPATCH_MODE: ${{ inputs.mode }}
         run: |
+          ARGS=()
           if [ -n "$DISPATCH_MAX_HOURS" ]; then
-            python -u scroll.py --max-hours "$DISPATCH_MAX_HOURS"
-          else
-            python -u scroll.py
+            ARGS+=(--max-hours "$DISPATCH_MAX_HOURS")
           fi
+          if [ -n "$DISPATCH_MODE" ]; then
+            ARGS+=(--mode "$DISPATCH_MODE")
+          fi
+          python -u scroll.py "${ARGS[@]}"

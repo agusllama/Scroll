@@ -2,14 +2,16 @@
 
 Provisionador automático, idempotente y blindado para repositorio público de GitHub Actions orientado a crear una VPS **Oracle Cloud Always Free** (`VM.Standard.A1.Flex`).
 
-## Especificaciones objetivo
+## Especificaciones objetivo (Modo Cascada)
 
 - **Shape:** `VM.Standard.A1.Flex` (Ampere ARM64)
-- **CPU / RAM:** `2 OCPUs` / `12 GB RAM`
-- **Almacenamiento:** `200 GB` Boot Volume (`10 VPU`, encriptación en tránsito habilitada)
+- **Prioridad 1 (`2c-12g`):** `2 OCPUs` / `12 GB RAM` / `200 GB` Boot Volume (`10 VPU`)
+- **Fallback automático (`1c-6g`):** `1 OCPU` / `6 GB RAM` / `100 GB` Boot Volume (`10 VPU`), preservando la otra mitad del cupo Always Free
+- **Gate multi-tier:** consulta ambos tamaños en una sola llamada `create_compute_capacity_report` por AD antes de intentar lanzar
 - **Sistema operativo:** última imagen oficial `Canonical Ubuntu 24.04` (`aarch64`, no Minimal)
 - **Red:** autodescubre una subnet pública existente (o crea `VCN + Internet Gateway + Route Table + Subnet pública` automáticamente si no existe)
 - **Idempotencia:** si ya existe una instancia `VM.Standard.A1.Flex` en la cuenta (`RUNNING`, `PROVISIONING`, `STARTING`, `STOPPING` o `STOPPED`), termina con éxito sin duplicar
+- **Modos (`--mode` / env `SCROLL_MODE`):** `cascade` (default), `primary-only` o `fallback-only`
 
 ## Blindaje de seguridad para repositorio público
 
