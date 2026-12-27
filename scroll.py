@@ -18,6 +18,7 @@ import argparse
 import base64
 from dataclasses import dataclass
 import json
+import math
 import os
 import random
 import re
@@ -25,8 +26,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
+import uuid
 
 TARGET_SHAPE = "VM.Standard.A1.Flex"
 TARGET_OCPUS = 2.0
@@ -60,15 +62,41 @@ DEFAULT_CASCADE_TIERS: tuple[TierSpec, ...] = (
         boot_volume_gb=100,
         boot_volume_vpus=TARGET_BOOT_VPU,
     ),
+    TierSpec(
+        name="1c-4g",
+        ocpus=1.0,
+        memory_in_gbs=4.0,
+        boot_volume_gb=50,
+        boot_volume_vpus=TARGET_BOOT_VPU,
+    ),
 )
 
 VALID_MODES = ("cascade", "primary-only", "fallback-only")
+VALID_STRATEGIES = ("hybrid", "capacity-report", "direct")
 
 MAX_WINDOW_HOURS = 5.5
-BASE_WAIT_SECONDS = 47
-MAX_ADAPTIVE_WAIT_SECONDS = 75
-JITTER_MIN = -4
-JITTER_MAX = 6
+BASE_WAIT_SECONDS = 18
+MIN_WAIT_SECONDS = 14
+MAX_ADAPTIVE_WAIT_SECONDS = 65
+JITTER_MIN = -3
+JITTER_MAX = 4
+INITIAL_RATE_LIMIT_WAIT_SECONDS = 60
+MAX_RATE_LIMIT_WAIT_SECONDS = 240
+RATE_LIMIT_STEP_SECONDS = 45
+PACE_RECOVERY_STREAK = 15
+PACE_RECOVERY_STEP_SECONDS = 5
+TOP_OF_HOUR_AVOID_UNTIL_SECOND = 45
+DIRECT_LAUNCH_PROBE_EVERY = 7
+DIRECT_PROBE_INTER_TIER_DELAY_SECONDS = 1.0
+STATUS_PUBLISH_INTERVAL_SECONDS = 240.0
+COMPUTE_CLIENT_TIMEOUT = (10.0, 45.0)
+
+_CAPACITY_STATUS_PRIORITY: dict[str, int] = {
+    "HARDWARE_NOT_SUPPORTED": 0,
+    "OUT_OF_HOST_CAPACITY": 1,
+    "UNKNOWN": 2,
+    "AVAILABLE": 3,
+}
 
 # --- Patrones de sanitización (Capa 2 anti-fugas) ---
 _RE_PEM_BLOCK = re.compile(
@@ -378,16 +406,38 @@ def ensure_public_subnet(vnet_client: Any, compartment_id: str) -> str:
 
 def find_existing_arm_instance(compute_client: Any, compartment_id: str) -> Any | None:
     """Verifica si ya existe una instancia VM.Standard.A1.Flex activa, en aprovisionamiento o detenida."""
-    active_states = {"RUNNING", "PROVISIONING", "STARTING", "STOPPING", "STOPPED"}
-    for inst in compute_client.list_instances(compartment_id=compartment_id).data:
-        if inst.shape == TARGET_SHAPE and inst.lifecycle_state in active_states:
-            register_secret(inst.id)
-            return inst
+    active_states = {
+        "RUNNING",
+        "PROVISIONING",
+        "STARTING",
+        "STOPPING",
+        "STOPPED",
+        "CREATING_IMAGE",
+        "MOVING",
+    }
+    page: str | None = None
+    seen_pages: set[str] = set()
+    while True:
+        kwargs: dict[str, Any] = {"compartment_id": compartment_id}
+        if page is not None:
+            kwargs["page"] = page
+        resp = compute_client.list_instances(**kwargs)
+        for inst in resp.data or []:
+            if inst.shape == TARGET_SHAPE and inst.lifecycle_state in active_states:
+                register_secret(inst.id)
+                return inst
+        has_next = getattr(resp, "has_next_page", False) is True
+        next_page = getattr(resp, "next_page", None)
+        if has_next and isinstance(next_page, str) and bool(next_page) and next_page not in seen_pages:
+            seen_pages.add(next_page)
+            page = next_page
+        else:
+            break
     return None
 
 
 def discover_ubuntu_arm_image(compute_client: Any, compartment_id: str) -> tuple[str, str]:
-    """Autodescubre la última imagen oficial Canonical Ubuntu 24.04 ARM64 (no Minimal)."""
+    """Autodescubre la última imagen oficial Canonical Ubuntu 24.04 ARM64 (no Minimal ni GPU)."""
     images = compute_client.list_images(
         compartment_id=compartment_id,
         operating_system="Canonical Ubuntu",
@@ -396,7 +446,12 @@ def discover_ubuntu_arm_image(compute_client: Any, compartment_id: str) -> tuple
         sort_by="TIMECREATED",
         sort_order="DESC",
     ).data
-    full_images = [img for img in images if "minimal" not in (img.display_name or "").lower()]
+    full_images = [
+        img
+        for img in (images or [])
+        if "minimal" not in (img.display_name or "").lower()
+        and "gpu" not in (img.display_name or "").lower()
+    ]
     if not full_images:
         raise RuntimeError("No se encontró una imagen Canonical Ubuntu 24.04 ARM64 disponible.")
     chosen = full_images[0]
@@ -412,8 +467,16 @@ def resolve_tiers(mode: str) -> tuple[TierSpec, ...]:
     if normalized == "primary-only":
         return (DEFAULT_CASCADE_TIERS[0],)
     if normalized == "fallback-only":
-        return (DEFAULT_CASCADE_TIERS[1],)
+        return DEFAULT_CASCADE_TIERS[1:]
     raise ValueError(f"Modo inválido '{mode}'. Opciones válidas: {', '.join(VALID_MODES)}")
+
+
+def resolve_strategy(strategy: str) -> str:
+    """Valida y normaliza la estrategia de sondeo."""
+    normalized = (strategy or "hybrid").strip().lower()
+    if normalized in VALID_STRATEGIES:
+        return normalized
+    raise ValueError(f"Estrategia inválida '{strategy}'. Opciones válidas: {', '.join(VALID_STRATEGIES)}")
 
 
 def format_specs_summary(tiers: tuple[TierSpec, ...] | list[TierSpec], winner: TierSpec | None = None) -> str:
@@ -425,7 +488,7 @@ def format_specs_summary(tiers: tuple[TierSpec, ...] | list[TierSpec], winner: T
         )
     if len(tiers) > 1:
         parts = " -> ".join(
-            f"{int(t.ocpus)}c/{int(t.memory_in_gbs)}GB ({t.boot_volume_gb}GB)" for t in tiers
+            f"{int(t.ocpus)}c/{int(t.memory_in_gbs)}G ({t.boot_volume_gb}G)" for t in tiers
         )
         return f"Cascada: {parts} | Ubuntu 24.04 ARM"
     only = tiers[0]
@@ -435,22 +498,121 @@ def format_specs_summary(tiers: tuple[TierSpec, ...] | list[TierSpec], winner: T
     )
 
 
-def parse_capacity_report(shape_availabilities: list[Any] | None, tiers: tuple[TierSpec, ...] | list[TierSpec]) -> dict[str, str]:
-    """Mapea los resultados del CapacityReport por (ocpus, memory_in_gbs), independiente del orden."""
+def parse_capacity_report(
+    shape_availabilities: list[Any] | None, tiers: tuple[TierSpec, ...] | list[TierSpec]
+) -> dict[str, str]:
+    """Mapea resultados del CapacityReport por (ocpus, memory_in_gbs) priorizando el mejor estado."""
     by_shape: dict[tuple[int, int], str] = {}
     for item in shape_availabilities or []:
         cfg = getattr(item, "instance_shape_config", None)
-        if cfg is None:
+        if cfg is None or getattr(cfg, "ocpus", None) is None or getattr(cfg, "memory_in_gbs", None) is None:
             continue
         key = (round(float(cfg.ocpus)), round(float(cfg.memory_in_gbs)))
-        status = str(getattr(item, "availability_status", None) or "UNKNOWN").upper()
-        by_shape[key] = status
+        raw_status = str(getattr(item, "availability_status", None) or "").strip().upper()
+        status = raw_status if raw_status in _CAPACITY_STATUS_PRIORITY else "UNKNOWN"
+        prev = by_shape.get(key)
+        if prev is None or _CAPACITY_STATUS_PRIORITY[status] > _CAPACITY_STATUS_PRIORITY[prev]:
+            by_shape[key] = status
 
     result: dict[str, str] = {}
     for tier in tiers:
         key = (round(float(tier.ocpus)), round(float(tier.memory_in_gbs)))
         result[tier.name] = by_shape.get(key, "UNKNOWN")
     return result
+
+
+def is_capacity_error(exc: Any) -> bool:
+    """Detecta errores de falta de capacidad tanto por código como por mensaje."""
+    code_lower = str(getattr(exc, "code", None) or "").strip().lower()
+    msg_lower = str(getattr(exc, "message", None) or "").strip().lower()
+    return (
+        code_lower in ("outofhostcapacity", "outofcapacity")
+        or "out of host capacity" in msg_lower
+        or "out of capacity" in msg_lower
+    )
+
+
+def is_rate_limit_error(exc: Any) -> bool:
+    """Detecta errores 429 / TooManyRequests por status HTTP, código o mensaje."""
+    status = getattr(exc, "status", None)
+    code_lower = str(getattr(exc, "code", None) or "").strip().lower()
+    msg_lower = str(getattr(exc, "message", None) or "").strip().lower()
+    return status == 429 or "toomanyrequests" in code_lower or "too many requests" in msg_lower
+
+
+def is_limit_error(exc: Any) -> bool:
+    """Detecta errores de límite o cuota alcanzada."""
+    code_lower = str(getattr(exc, "code", None) or "").strip().lower()
+    return code_lower in ("limitexceeded", "quotaexceeded")
+
+
+def compute_sleep_seconds(
+    base_wait: int, now_utc: datetime | None = None, rng: Any = random
+) -> int:
+    """Calcula espera con jitter y desvía llamadas que caerían en el pico :59:58-:00:44 UTC."""
+    wait_s = max(MIN_WAIT_SECONDS, int(base_wait) + rng.randint(JITTER_MIN, JITTER_MAX))
+    ref_now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    next_utc = ref_now + timedelta(seconds=wait_s)
+    if next_utc.minute == 59 and next_utc.second >= 58:
+        wait_s += (60 - next_utc.second) + TOP_OF_HOUR_AVOID_UNTIL_SECOND + rng.randint(2, 10)
+    elif next_utc.minute == 0 and next_utc.second < TOP_OF_HOUR_AVOID_UNTIL_SECOND:
+        wait_s += (TOP_OF_HOUR_AVOID_UNTIL_SECOND - next_utc.second) + rng.randint(2, 10)
+    return wait_s
+
+
+def apply_rate_limit_backoff(
+    current_base_wait: int,
+    rate_limit_wait: int,
+    now_utc: datetime | None = None,
+    rng: Any = random,
+) -> tuple[int, int, int]:
+    """Aplica backoff AIMD ante 429, con penalización suave si ocurrió en el pico :00/:01 UTC."""
+    ref_now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    penalty = 5 if ref_now.minute in (0, 1) else 10
+    new_base = min(MAX_ADAPTIVE_WAIT_SECONDS, int(current_base_wait) + penalty)
+    pause_s = int(rate_limit_wait) + rng.randint(0, 15)
+    next_rl_wait = min(MAX_RATE_LIMIT_WAIT_SECONDS, int(rate_limit_wait) + RATE_LIMIT_STEP_SECONDS)
+    return new_base, pause_s, next_rl_wait
+
+
+def maybe_recover_pace(current_base_wait: int, clean_streak: int) -> tuple[int, int, bool]:
+    """Reduce gradualmente el ritmo base tras una racha limpia de intentos sin 429."""
+    if current_base_wait > BASE_WAIT_SECONDS and clean_streak >= PACE_RECOVERY_STREAK:
+        return max(BASE_WAIT_SECONDS, current_base_wait - PACE_RECOVERY_STEP_SECONDS), 0, True
+    return current_base_wait, clean_streak, False
+
+
+def should_run_direct_probe(
+    strategy: str, attempts: int, clean_streak: int, current_base_wait: int
+) -> bool:
+    """Decide si este ciclo ejecuta sonda directa con launch_instance."""
+    if strategy == "direct":
+        return True
+    if strategy == "capacity-report":
+        return False
+    return (
+        attempts > 0
+        and (attempts % DIRECT_LAUNCH_PROBE_EVERY == 0)
+        and clean_streak >= 5
+        and current_base_wait <= (BASE_WAIT_SECONDS + 10)
+    )
+
+
+def select_direct_probe_tiers(
+    tiers: tuple[TierSpec, ...] | list[TierSpec],
+    probe_index: int,
+    active_ad_count: int = 1,
+) -> list[TierSpec]:
+    """En sondas directas con >=3 tiers, prueba el primario y alterna los fallbacks (máx. 2 llamadas)."""
+    if len(tiers) <= 2:
+        return list(tiers)
+    num_fallbacks = len(tiers) - 1
+    if active_ad_count > 1 and math.gcd(active_ad_count, num_fallbacks) > 1:
+        step_idx = probe_index // active_ad_count
+    else:
+        step_idx = probe_index
+    fallback_idx = 1 + (step_idx % num_fallbacks)
+    return [tiers[0], tiers[fallback_idx]]
 
 
 def select_launch_candidates(
@@ -508,13 +670,23 @@ def attempt_cascade_launch(
     ssh_pub_key: str,
     candidates: list[TierSpec],
     attempts: int,
+    inter_tier_delay_seconds: float = 0.0,
+    deadline: float | None = None,
 ) -> tuple[Any | None, TierSpec | None, Exception | None]:
-    """Intenta lanzar los candidatos en orden estricto de prioridad con fallback seguro."""
+    """Intenta lanzar los candidatos en orden estricto de prioridad con fallback seguro.
+
+    Retorna `(created, tier, None)` si creó la instancia, `(existing, None, None)` si
+    detectó una instancia ya existente tras `LimitExceeded` en un tier intermedio, o
+    `(None, None, last_oohc_exc)` si todos los candidatos devolvieron falta de capacidad.
+    """
     import oci
 
     last_oohc_exc: Exception | None = None
 
     for idx, tier in enumerate(candidates):
+        if idx > 0 and deadline is not None and deadline <= time.monotonic():
+            return None, None, last_oohc_exc
+
         has_smaller_remaining = idx < (len(candidates) - 1)
         launch_details = oci.core.models.LaunchInstanceDetails(
             availability_domain=ad_name,
@@ -543,16 +715,20 @@ def attempt_cascade_launch(
         )
 
         try:
-            created = compute_client.launch_instance(launch_details).data
+            created = compute_client.launch_instance(
+                launch_details, opc_retry_token=uuid.uuid4().hex
+            ).data
             return created, tier, None
 
         except oci.exceptions.ServiceError as exc:
             msg_raw = (exc.message or "").strip()
-            msg_lower = msg_raw.lower()
             code = (exc.code or "").strip()
-            code_lower = code.lower()
 
-            if "out of host capacity" in msg_lower or "out of capacity" in msg_lower:
+            # 429 tiene prioridad estricta sobre cualquier otro clasificador
+            if is_rate_limit_error(exc):
+                raise
+
+            if is_capacity_error(exc):
                 last_oohc_exc = exc
                 if has_smaller_remaining:
                     next_tier = candidates[idx + 1]
@@ -561,46 +737,59 @@ def attempt_cascade_launch(
                         f"probando fallback {next_tier.name} en este mismo ciclo.",
                         "WARN",
                     )
+                    if inter_tier_delay_seconds > 0:
+                        if deadline is not None:
+                            remaining_s = deadline - time.monotonic()
+                            if remaining_s <= 0:
+                                return None, None, last_oohc_exc
+                            time.sleep(min(inter_tier_delay_seconds, remaining_s))
+                        else:
+                            time.sleep(inter_tier_delay_seconds)
                     continue
                 return None, None, last_oohc_exc
 
-            if exc.status == 429 or "toomanyrequests" in code_lower:
-                # Jamás golpear el siguiente tier tras un 429
-                raise
-
-            if code_lower in ("limitexceeded", "quotaexceeded"):
-                existing_now = find_existing_arm_instance(compute_client, compartment_id)
+            if is_limit_error(exc):
+                # En el último candidato dejamos la verificación única en run()
+                if not has_smaller_remaining:
+                    raise
+                try:
+                    existing_now = find_existing_arm_instance(compute_client, compartment_id)
+                except Exception:
+                    existing_now = None
                 if existing_now is not None:
-                    sc = getattr(existing_now, "shape_config", None)
-                    matched_tier = tier
-                    if sc is not None and getattr(sc, "ocpus", None) and getattr(sc, "memory_in_gbs", None):
-                        matched_tier = TierSpec(
-                            name=f"{int(round(float(sc.ocpus)))}c-{int(round(float(sc.memory_in_gbs)))}g",
-                            ocpus=float(sc.ocpus),
-                            memory_in_gbs=float(sc.memory_in_gbs),
-                            boot_volume_gb=tier.boot_volume_gb,
-                            boot_volume_vpus=tier.boot_volume_vpus,
-                        )
-                    return existing_now, matched_tier, None
+                    # winner=None evita reportar boot_volume_gb del tier fallido
+                    return existing_now, None, None
 
-                if has_smaller_remaining:
-                    next_tier = candidates[idx + 1]
-                    log(
-                        f"Intento #{attempts} en {ad_short}: {code} en tier {tier.name} ({msg_raw}); "
-                        f"intentando tier menor {next_tier.name}.",
-                        "WARN",
-                    )
-                    continue
-                raise
+                next_tier = candidates[idx + 1]
+                log(
+                    f"Intento #{attempts} en {ad_short}: {code} en tier {tier.name} ({msg_raw}); "
+                    f"intentando tier menor {next_tier.name}.",
+                    "WARN",
+                )
+                if inter_tier_delay_seconds > 0:
+                    if deadline is not None:
+                        remaining_s = deadline - time.monotonic()
+                        if remaining_s <= 0:
+                            return None, None, last_oohc_exc
+                        time.sleep(min(inter_tier_delay_seconds, remaining_s))
+                    else:
+                        time.sleep(inter_tier_delay_seconds)
+                continue
 
             raise
 
     return None, None, last_oohc_exc
 
 
-def run(max_hours_override: float | None = None, check_only: bool = False, mode: str = "cascade") -> int:
+def run(
+    max_hours_override: float | None = None,
+    check_only: bool = False,
+    mode: str = "cascade",
+    strategy: str = "hybrid",
+) -> int:
     import oci
 
+    strategy = resolve_strategy(strategy)
     tiers = resolve_tiers(mode)
     specs_summary = format_specs_summary(tiers)
 
@@ -617,20 +806,24 @@ def run(max_hours_override: float | None = None, check_only: bool = False, mode:
         cfg,
         retry_strategy=oci.retry.NoneRetryStrategy(),
         circuit_breaker_strategy=oci.circuit_breaker.NoCircuitBreakerStrategy(),
+        timeout=COMPUTE_CLIENT_TIMEOUT,
     )
     vnet_client = oci.core.VirtualNetworkClient(cfg)
+
+    def _instance_specs(inst: Any) -> str:
+        sc = getattr(inst, "shape_config", None)
+        if sc is not None and getattr(sc, "ocpus", None) and getattr(sc, "memory_in_gbs", None):
+            return (
+                f"{int(round(float(sc.ocpus)))} OCPU / {int(round(float(sc.memory_in_gbs)))} GB RAM / "
+                "Ubuntu 24.04 ARM64"
+            )
+        return specs_summary
 
     # 1. Idempotencia: comprobar si ya existe una instancia ARM en la cuenta
     existing = find_existing_arm_instance(compute_client, compartment_id)
     if existing is not None:
         ad_short = short_ad_name(existing.availability_domain or "")
-        sc = getattr(existing, "shape_config", None)
-        existing_specs = specs_summary
-        if sc is not None and getattr(sc, "ocpus", None) and getattr(sc, "memory_in_gbs", None):
-            existing_specs = (
-                f"{int(round(float(sc.ocpus)))} OCPU / {int(round(float(sc.memory_in_gbs)))} GB RAM / "
-                "Ubuntu 24.04 ARM64"
-            )
+        existing_specs = _instance_specs(existing)
         log(
             f"Idempotencia: ya existe una instancia {TARGET_SHAPE} en estado {existing.lifecycle_state} ({ad_short}). Finalizando sin duplicar.",
             "OK",
@@ -659,7 +852,8 @@ def run(max_hours_override: float | None = None, check_only: bool = False, mode:
 
     log(
         f"Recursos listos | ADs: {len(ads)} ({', '.join(short_ad_name(a) for a in ads)}) | "
-        f"Imagen: {image_name} | Modo: {mode} | Objetivo: {specs_summary} | "
+        f"Imagen: {image_name} | Modo: {mode} | Estrategia: {strategy} | "
+        f"Ritmo base: ~{BASE_WAIT_SECONDS}s | Objetivo: {specs_summary} | "
         f"Ventana máx: {effective_hours:.2f}h",
         "OK",
     )
@@ -674,14 +868,18 @@ def run(max_hours_override: float | None = None, check_only: bool = False, mode:
         log("Modo --check-only completado sin lanzar instancia.", "OK")
         return 0
 
-    # 3. Bucle de búsqueda rotando ADs con gate CapacityReport multi-tier y auto-ajuste anti-429
+    # 3. Bucle de búsqueda rotando ADs con estrategia híbrida, evasión :00 UTC y control AIMD
     deadline = time.monotonic() + (effective_hours * 3600.0)
     active_ads = list(ads)
+    unsupported_tiers_by_ad: dict[str, set[str]] = {}
     attempts = 0
     rate_limits_429 = 0
     ad_index = 0
     current_base_wait = BASE_WAIT_SECONDS
-    rate_limit_wait = 120
+    rate_limit_wait = INITIAL_RATE_LIMIT_WAIT_SECONDS
+    clean_streak = 0
+    recovery_streak = 0
+    direct_probe_count = 0
     last_ad_short = short_ad_name(active_ads[0])
 
     status_pub.publish(
@@ -689,78 +887,220 @@ def run(max_hours_override: float | None = None, check_only: bool = False, mode:
         run_attempts=0,
         rate_limits_429=0,
         last_ad=last_ad_short,
-        last_result="Iniciando ciclo de búsqueda (Cascada CapacityReport)...",
+        last_result=f"Iniciando ciclo de búsqueda ({strategy})...",
         pace_seconds=current_base_wait,
         remaining_minutes=int(effective_hours * 60),
         window_hours=effective_hours,
         specs=specs_summary,
     )
+    last_status_pub_ts = time.monotonic()
+
+    def _maybe_publish_searching(ad_s: str, result_msg: str, rem_m: int, force: bool = False) -> None:
+        nonlocal last_status_pub_ts
+        now_mono = time.monotonic()
+        if force or attempts == 1 or (now_mono - last_status_pub_ts) >= STATUS_PUBLISH_INTERVAL_SECONDS:
+            status_pub.publish(
+                state="SEARCHING",
+                run_attempts=attempts,
+                rate_limits_429=rate_limits_429,
+                last_ad=ad_s,
+                last_result=result_msg,
+                pace_seconds=current_base_wait,
+                remaining_minutes=rem_m,
+                window_hours=effective_hours,
+                specs=specs_summary,
+            )
+            last_status_pub_ts = now_mono
+
+    def _confirm_existing_after_error(ad_s: str, reason: str, include_reason_in_status: bool = True) -> bool:
+        try:
+            existing_found = find_existing_arm_instance(compute_client, compartment_id)
+        except Exception:
+            return False
+        if existing_found is None:
+            return False
+        found_ad = short_ad_name(getattr(existing_found, "availability_domain", None) or ad_s)
+        found_specs = _instance_specs(existing_found)
+        log(
+            f"Instancia {TARGET_SHAPE} confirmada activa en {found_ad} tras {reason}.",
+            "OK",
+        )
+        last_res = (
+            f"VPS detectada activa en {found_ad} (tras {reason})"
+            if include_reason_in_status
+            else f"VPS detectada activa en {found_ad}"
+        )
+        status_pub.publish(
+            state="FOUND",
+            run_attempts=attempts,
+            rate_limits_429=rate_limits_429,
+            last_ad=found_ad,
+            last_result=last_res,
+            pace_seconds=current_base_wait,
+            remaining_minutes=0,
+            window_hours=effective_hours,
+            specs=found_specs,
+        )
+        send_webhook_notification(
+            f"Scroll: VPS Oracle Always Free confirmada activa en {found_ad} ({found_specs}) "
+            f"tras {attempts} intento(s). Consultá la IP pública en Oracle Cloud Console."
+        )
+        return True
 
     while time.monotonic() < deadline and active_ads:
-        ad_name = active_ads[ad_index % len(active_ads)]
+        current_pos = ad_index % len(active_ads)
+        ad_name = active_ads[current_pos]
         ad_short = short_ad_name(ad_name)
         last_ad_short = ad_short
         ad_index += 1
         attempts += 1
         rem_min = max(0, int((deadline - time.monotonic()) / 60))
+        attempted_launch_this_cycle = False
+        is_direct_probe = False
+        probe_tiers: list[TierSpec] = []
+        eligible_for_ad: list[TierSpec] = list(tiers)
 
         try:
-            # Gate liviano de solo lectura por AD consultando todos los tiers en 1 llamada
-            status_by_tier = check_ad_capacity_cascade(compute_client, compartment_id, ad_name, tiers)
-            candidates, all_unsupported = select_launch_candidates(status_by_tier, tiers)
-
-            if all_unsupported:
-                log(f"{ad_short} reporta HARDWARE_NOT_SUPPORTED para todos los tiers; se excluye de la rotación.", "WARN")
-                active_ads = [a for a in active_ads if a != ad_name]
-                continue
-
-            if not candidates:
-                rate_limit_wait = 120
-                wait_s = max(30, current_base_wait + random.randint(JITTER_MIN, JITTER_MAX))
-                tier_summary = ", ".join(f"{t.name}={status_by_tier[t.name]}" for t in tiers)
-                log(
-                    f"Intento #{attempts} en {ad_short}: sin capacidad ({tier_summary}). Próximo intento en {wait_s}s (restan {rem_min} min).",
-                    "WARN",
-                )
-                if attempts == 1 or attempts % 5 == 0:
-                    status_pub.publish(
-                        state="SEARCHING",
-                        run_attempts=attempts,
-                        rate_limits_429=rate_limits_429,
-                        last_ad=ad_short,
-                        last_result="Sin capacidad disponible (Cascada CapacityReport)",
-                        pace_seconds=current_base_wait,
-                        remaining_minutes=rem_min,
-                        window_hours=effective_hours,
-                        specs=specs_summary,
+            if should_run_direct_probe(strategy, attempts, clean_streak, current_base_wait):
+                unsup_set = unsupported_tiers_by_ad.get(ad_name, set())
+                eligible_for_ad = [t for t in tiers if t.name not in unsup_set]
+                if not eligible_for_ad:
+                    log(
+                        f"{ad_short} no tiene tiers elegibles conocidos; se excluye de la rotación.",
+                        "WARN",
                     )
+                    active_ads = [a for a in active_ads if a != ad_name]
+                    ad_index = current_pos
+                    continue
+
+                is_direct_probe = True
+                probe_tiers = (
+                    list(eligible_for_ad)
+                    if strategy == "direct"
+                    else select_direct_probe_tiers(
+                        eligible_for_ad, direct_probe_count, active_ad_count=len(active_ads)
+                    )
+                )
+                direct_probe_count += 1
+                probe_desc = ", ".join(t.name for t in probe_tiers)
+                log(
+                    f"Intento #{attempts} en {ad_short}: sonda directa [{probe_desc}]...",
+                    "INFO",
+                )
+                attempted_launch_this_cycle = True
+                created, winner, last_oohc = attempt_cascade_launch(
+                    compute_client=compute_client,
+                    compartment_id=compartment_id,
+                    ad_name=ad_name,
+                    ad_short=ad_short,
+                    image_id=image_id,
+                    subnet_id=subnet_id,
+                    ssh_pub_key=ssh_pub_key,
+                    candidates=probe_tiers,
+                    attempts=attempts,
+                    inter_tier_delay_seconds=DIRECT_PROBE_INTER_TIER_DELAY_SECONDS,
+                    deadline=deadline,
+                )
+            else:
+                # Gate liviano de solo lectura por AD consultando todos los tiers en 1 llamada
+                status_by_tier = check_ad_capacity_cascade(compute_client, compartment_id, ad_name, tiers)
+                ad_unsup = unsupported_tiers_by_ad.setdefault(ad_name, set())
+                for t in tiers:
+                    if status_by_tier.get(t.name) == "HARDWARE_NOT_SUPPORTED":
+                        ad_unsup.add(t.name)
+                    elif t.name in ad_unsup and status_by_tier.get(t.name) == "AVAILABLE":
+                        ad_unsup.discard(t.name)
+
+                candidates, all_unsupported = select_launch_candidates(status_by_tier, tiers)
+
+                if all_unsupported:
+                    log(
+                        f"{ad_short} reporta HARDWARE_NOT_SUPPORTED para todos los tiers; se excluye de la rotación.",
+                        "WARN",
+                    )
+                    active_ads = [a for a in active_ads if a != ad_name]
+                    ad_index = current_pos
+                    continue
+
+                if not candidates:
+                    rate_limit_wait = INITIAL_RATE_LIMIT_WAIT_SECONDS
+                    clean_streak += 1
+                    recovery_streak += 1
+                    current_base_wait, recovery_streak, recovered = maybe_recover_pace(
+                        current_base_wait, recovery_streak
+                    )
+                    if recovered:
+                        log(f"Ritmo recuperado gradualmente a ~{current_base_wait}s tras racha limpia.", "INFO")
+                    wait_s = compute_sleep_seconds(current_base_wait)
+                    tier_summary = ", ".join(f"{t.name}={status_by_tier[t.name]}" for t in tiers)
+                    log(
+                        f"Intento #{attempts} en {ad_short}: sin capacidad ({tier_summary}). Próximo intento en {wait_s}s (restan {rem_min} min).",
+                        "WARN",
+                    )
+                    _maybe_publish_searching(
+                        ad_short,
+                        f"Sin capacidad disponible ({strategy})",
+                        rem_min,
+                    )
+                    remaining_s = deadline - time.monotonic()
+                    if remaining_s <= 0:
+                        break
+                    time.sleep(min(wait_s, remaining_s))
+                    continue
+
+                # Al menos un tier indicó AVAILABLE o UNKNOWN -> lanzar en orden de prioridad
+                cand_summary = ", ".join(f"{t.name}={status_by_tier[t.name]}" for t in candidates)
+                log(f"Intento #{attempts} en {ad_short}: candidatos [{cand_summary}]. Lanzando...", "OK")
+                attempted_launch_this_cycle = True
+                created, winner, last_oohc = attempt_cascade_launch(
+                    compute_client=compute_client,
+                    compartment_id=compartment_id,
+                    ad_name=ad_name,
+                    ad_short=ad_short,
+                    image_id=image_id,
+                    subnet_id=subnet_id,
+                    ssh_pub_key=ssh_pub_key,
+                    candidates=candidates,
+                    attempts=attempts,
+                    inter_tier_delay_seconds=0.0,
+                    deadline=deadline,
+                )
+
+            if created is None:
+                if last_oohc is not None:
+                    raise last_oohc
                 remaining_s = deadline - time.monotonic()
                 if remaining_s <= 0:
                     break
-                time.sleep(min(wait_s, remaining_s))
-                continue
-
-            # Al menos un tier indicó AVAILABLE o UNKNOWN -> lanzar en orden de prioridad
-            cand_summary = ", ".join(f"{t.name}={status_by_tier[t.name]}" for t in candidates)
-            log(f"Intento #{attempts} en {ad_short}: candidatos [{cand_summary}]. Lanzando...", "OK")
-            created, winner, last_oohc = attempt_cascade_launch(
-                compute_client=compute_client,
-                compartment_id=compartment_id,
-                ad_name=ad_name,
-                ad_short=ad_short,
-                image_id=image_id,
-                subnet_id=subnet_id,
-                ssh_pub_key=ssh_pub_key,
-                candidates=candidates,
-                attempts=attempts,
-            )
-            if created is None or winner is None:
-                if last_oohc is not None:
-                    raise last_oohc
+                time.sleep(min(compute_sleep_seconds(current_base_wait), remaining_s))
                 continue
 
             register_secret(created.id)
             winner_ad_short = short_ad_name(getattr(created, "availability_domain", None) or ad_name)
+            if winner is None:
+                existing_specs = _instance_specs(created)
+                log(
+                    f"Instancia {TARGET_SHAPE} ({existing_specs}) detectada activa en {winner_ad_short} "
+                    f"tras LimitExceeded en intento #{attempts}. Finalizando limpio.",
+                    "OK",
+                )
+                status_pub.publish(
+                    state="FOUND",
+                    run_attempts=attempts,
+                    rate_limits_429=rate_limits_429,
+                    last_ad=winner_ad_short,
+                    last_result=f"VPS detectada activa en {winner_ad_short}",
+                    pace_seconds=current_base_wait,
+                    remaining_minutes=0,
+                    window_hours=effective_hours,
+                    specs=existing_specs,
+                )
+                send_webhook_notification(
+                    f"Scroll: VPS Oracle Always Free detectada activa en {winner_ad_short} "
+                    f"({existing_specs}) tras {attempts} intento(s). Consultá la IP pública en Oracle Cloud Console."
+                )
+                return 0
+
             winner_specs = format_specs_summary(tiers, winner=winner)
             log(
                 f"VPS {TARGET_SHAPE} [{winner.name}] ({winner_specs}) "
@@ -787,62 +1127,81 @@ def run(max_hours_override: float | None = None, check_only: bool = False, mode:
 
         except oci.exceptions.ServiceError as exc:
             msg_raw = (exc.message or "").strip()
-            msg_lower = msg_raw.lower()
             code = (exc.code or "").strip()
             code_lower = code.lower()
 
-            if "out of host capacity" in msg_lower or "out of capacity" in msg_lower:
-                rate_limit_wait = 120
-                wait_s = max(30, current_base_wait + random.randint(JITTER_MIN, JITTER_MAX))
+            # 429 tiene prioridad estricta sobre cualquier otro clasificador
+            if is_rate_limit_error(exc):
+                rate_limits_429 += 1
+                clean_streak = 0
+                recovery_streak = 0
+                current_base_wait, pause_s, rate_limit_wait = apply_rate_limit_backoff(
+                    current_base_wait, rate_limit_wait
+                )
                 log(
-                    f"Intento #{attempts} en {ad_short}: sin capacidad al lanzar (Out of host capacity). Próximo en {wait_s}s (restan {rem_min} min).",
+                    f"Intento #{attempts} en {ad_short}: 429 TooManyRequests. Pausa de {pause_s}s y ritmo ajustado a ~{current_base_wait}s.",
                     "WARN",
                 )
-                if attempts == 1 or attempts % 5 == 0:
-                    status_pub.publish(
-                        state="SEARCHING",
-                        run_attempts=attempts,
-                        rate_limits_429=rate_limits_429,
-                        last_ad=ad_short,
-                        last_result="Sin capacidad disponible (Out of host capacity)",
-                        pace_seconds=current_base_wait,
-                        remaining_minutes=rem_min,
-                        window_hours=effective_hours,
-                        specs=specs_summary,
-                    )
+                # Forzar solo en el primer 429 del ciclo para cuidar el cupo diario de KV
+                _maybe_publish_searching(
+                    ad_short,
+                    f"429 TooManyRequests (ritmo ajustado a ~{current_base_wait}s)",
+                    rem_min,
+                    force=(rate_limits_429 == 1),
+                )
+                remaining_s = deadline - time.monotonic()
+                if remaining_s <= 0:
+                    break
+                time.sleep(min(pause_s, remaining_s))
+
+            elif is_capacity_error(exc):
+                rate_limit_wait = INITIAL_RATE_LIMIT_WAIT_SECONDS
+                clean_streak += 1
+                recovery_streak += 1
+                current_base_wait, recovery_streak, recovered = maybe_recover_pace(
+                    current_base_wait, recovery_streak
+                )
+                if recovered:
+                    log(f"Ritmo recuperado gradualmente a ~{current_base_wait}s tras racha limpia.", "INFO")
+                wait_s = compute_sleep_seconds(current_base_wait)
+                origin_tag = "sonda directa" if is_direct_probe else "al lanzar"
+                log(
+                    f"Intento #{attempts} en {ad_short}: sin capacidad [{origin_tag}] (Out of host capacity). Próximo en {wait_s}s (restan {rem_min} min).",
+                    "WARN",
+                )
+                _maybe_publish_searching(
+                    ad_short,
+                    f"Sin capacidad disponible ({origin_tag})",
+                    rem_min,
+                )
                 remaining_s = deadline - time.monotonic()
                 if remaining_s <= 0:
                     break
                 time.sleep(min(wait_s, remaining_s))
 
-            elif exc.status == 429 or "toomanyrequests" in code_lower:
-                rate_limits_429 += 1
-                current_base_wait = min(MAX_ADAPTIVE_WAIT_SECONDS, current_base_wait + 15)
-                log(
-                    f"Intento #{attempts} en {ad_short}: 429 TooManyRequests. Pausa de {rate_limit_wait}s y ritmo ajustado a ~{current_base_wait}s.",
-                    "WARN",
-                )
-                status_pub.publish(
-                    state="SEARCHING",
-                    run_attempts=attempts,
-                    rate_limits_429=rate_limits_429,
-                    last_ad=ad_short,
-                    last_result=f"429 TooManyRequests (ritmo ajustado a ~{current_base_wait}s)",
-                    pace_seconds=current_base_wait,
-                    remaining_minutes=rem_min,
-                    window_hours=effective_hours,
-                    specs=specs_summary,
-                )
-                remaining_s = deadline - time.monotonic()
-                if remaining_s <= 0:
-                    break
-                time.sleep(min(rate_limit_wait, remaining_s))
-                rate_limit_wait = min(300, rate_limit_wait + 60)
+            elif is_limit_error(exc):
+                try:
+                    existing_now = find_existing_arm_instance(compute_client, compartment_id)
+                except Exception as lookup_exc:
+                    wait_s = max(30, current_base_wait + 15)
+                    log(
+                        f"Error transitorio verificando instancias tras {code} ({type(lookup_exc).__name__}). Reintentando en {wait_s}s.",
+                        "WARN",
+                    )
+                    _maybe_publish_searching(
+                        ad_short,
+                        f"Verificando cuota tras error transitorio ({code})",
+                        rem_min,
+                    )
+                    remaining_s = deadline - time.monotonic()
+                    if remaining_s <= 0:
+                        break
+                    time.sleep(min(wait_s, remaining_s))
+                    continue
 
-            elif code_lower in ("limitexceeded", "quotaexceeded"):
-                existing_now = find_existing_arm_instance(compute_client, compartment_id)
                 if existing_now is not None:
-                    found_ad = short_ad_name(existing_now.availability_domain or "")
+                    found_ad = short_ad_name(existing_now.availability_domain or ad_short)
+                    found_specs = _instance_specs(existing_now)
                     log(
                         f"Instancia {TARGET_SHAPE} detectada tras {code} ({found_ad}). Finalizando limpio.",
                         "OK",
@@ -856,9 +1215,32 @@ def run(max_hours_override: float | None = None, check_only: bool = False, mode:
                         pace_seconds=current_base_wait,
                         remaining_minutes=0,
                         window_hours=effective_hours,
-                        specs=specs_summary,
+                        specs=found_specs,
+                    )
+                    send_webhook_notification(
+                        f"Scroll: VPS Oracle Always Free detectada activa en {found_ad} ({found_specs}) "
+                        f"tras {attempts} intento(s). Consultá la IP pública en Oracle Cloud Console."
                     )
                     return 0
+
+                if is_direct_probe and eligible_for_ad and eligible_for_ad[-1] not in probe_tiers:
+                    wait_s = compute_sleep_seconds(current_base_wait)
+                    log(
+                        f"Intento #{attempts} en {ad_short}: {code} en sonda parcial ({msg_raw}); "
+                        f"continuando para probar tier menor en próximo ciclo ({wait_s}s).",
+                        "WARN",
+                    )
+                    _maybe_publish_searching(
+                        ad_short,
+                        f"Límite en sonda parcial ({code}), probando tier menor",
+                        rem_min,
+                    )
+                    remaining_s = deadline - time.monotonic()
+                    if remaining_s <= 0:
+                        break
+                    time.sleep(min(wait_s, remaining_s))
+                    continue
+
                 log(f"Detenido por límite/cuota ({exc.status} {code}): {msg_raw}", "ERR")
                 status_pub.publish(
                     state="ERROR",
@@ -889,10 +1271,18 @@ def run(max_hours_override: float | None = None, check_only: bool = False, mode:
                 return 1
 
             else:
-                wait_s = max(45, current_base_wait + 15)
+                if attempted_launch_this_cycle and exc.status in (500, 502, 503, 504):
+                    if _confirm_existing_after_error(ad_short, f"HTTP {exc.status}"):
+                        return 0
+                wait_s = max(30, current_base_wait + 15)
                 log(
                     f"Respuesta inesperada en {ad_short} ({exc.status} {code}): {msg_raw}. Reintentando en {wait_s}s.",
                     "WARN",
+                )
+                _maybe_publish_searching(
+                    ad_short,
+                    f"Respuesta inesperada ({exc.status} {code})",
+                    rem_min,
                 )
                 remaining_s = deadline - time.monotonic()
                 if remaining_s <= 0:
@@ -900,11 +1290,38 @@ def run(max_hours_override: float | None = None, check_only: bool = False, mode:
                 time.sleep(min(wait_s, remaining_s))
 
         except Exception as exc:
+            if attempted_launch_this_cycle:
+                if _confirm_existing_after_error(ad_short, f"error transitorio ({type(exc).__name__})"):
+                    return 0
+
             log(f"Error transitorio de red: {type(exc).__name__}. Reintentando en 60s.", "WARN")
+            _maybe_publish_searching(
+                ad_short,
+                f"Error transitorio de red ({type(exc).__name__})",
+                rem_min,
+            )
             remaining_s = deadline - time.monotonic()
             if remaining_s <= 0:
                 break
             time.sleep(min(60, remaining_s))
+
+    if not active_ads:
+        log(
+            f"Todos los ADs reportaron HARDWARE_NOT_SUPPORTED para los tiers solicitados ({specs_summary}).",
+            "ERR",
+        )
+        status_pub.publish(
+            state="ERROR",
+            run_attempts=attempts,
+            rate_limits_429=rate_limits_429,
+            last_ad=last_ad_short,
+            last_result="Todos los ADs reportan HARDWARE_NOT_SUPPORTED",
+            pace_seconds=current_base_wait,
+            remaining_minutes=0,
+            window_hours=effective_hours,
+            specs=specs_summary,
+        )
+        return 1
 
     status_pub.publish(
         state="WAITING_NEXT_CYCLE",
@@ -939,7 +1356,13 @@ def main() -> int:
         "--mode",
         choices=VALID_MODES,
         default=os.environ.get("SCROLL_MODE", "cascade").strip().lower() or "cascade",
-        help="Estrategia de tiers: cascade (2c/12g -> 1c/6g), primary-only o fallback-only.",
+        help="Estrategia de tiers: cascade (2c/12g -> 1c/6g -> 1c/4g), primary-only o fallback-only.",
+    )
+    parser.add_argument(
+        "--strategy",
+        choices=VALID_STRATEGIES,
+        default=os.environ.get("SCROLL_STRATEGY", "hybrid").strip().lower() or "hybrid",
+        help="Estrategia de sondeo: hybrid (CapacityReport + sonda directa), capacity-report o direct.",
     )
     parser.add_argument(
         "--check-only",
@@ -949,7 +1372,12 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        return run(max_hours_override=args.max_hours, check_only=args.check_only, mode=args.mode)
+        return run(
+            max_hours_override=args.max_hours,
+            check_only=args.check_only,
+            mode=args.mode,
+            strategy=args.strategy,
+        )
     except Exception as exc:
         log(f"Error fatal: {exc}", "ERR")
         return 1

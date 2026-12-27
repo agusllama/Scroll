@@ -2,15 +2,18 @@
 
 Provisionador automático, idempotente y blindado para repositorio público de GitHub Actions orientado a crear una VPS **Oracle Cloud Always Free** (`VM.Standard.A1.Flex`).
 
-## Especificaciones objetivo (Modo Cascada)
+## Especificaciones objetivo (Modo Cascada + Estrategia Híbrida)
 
 - **Shape:** `VM.Standard.A1.Flex` (Ampere ARM64)
 - **Prioridad 1 (`2c-12g`):** `2 OCPUs` / `12 GB RAM` / `200 GB` Boot Volume (`10 VPU`)
-- **Fallback automático (`1c-6g`):** `1 OCPU` / `6 GB RAM` / `100 GB` Boot Volume (`10 VPU`), preservando la otra mitad del cupo Always Free
-- **Gate multi-tier:** consulta ambos tamaños en una sola llamada `create_compute_capacity_report` por AD antes de intentar lanzar
-- **Sistema operativo:** última imagen oficial `Canonical Ubuntu 24.04` (`aarch64`, no Minimal)
+- **Fallback 1 (`1c-6g`):** `1 OCPU` / `6 GB RAM` / `100 GB` Boot Volume (`10 VPU`)
+- **Fallback 2 (`1c-4g`):** `1 OCPU` / `4 GB RAM` / `50 GB` Boot Volume (`10 VPU`) para tolerar fragmentación de RAM o disco parcial
+- **Estrategia de sondeo (`--strategy` / env `SCROLL_STRATEGY`):** `hybrid` (default: `CapacityReport` multi-tier + sonda directa con `launch_instance` cada 7 ciclos cuando `clean_streak >= 5` y ritmo `<= 28s`, rotando ADs y omitiendo tiers `HARDWARE_NOT_SUPPORTED`), `capacity-report` o `direct`
+- **Ritmo adaptativo AIMD:** base `~18s` (con jitter), desvío automático del pico global `:59:58–:00:44` UTC, penalización suave ante `429` en `:00/:01` y recuperación gradual tras racha limpia
+- **Telemetría KV eficiente:** publicación al Cloudflare Worker limitada por tiempo (cada `240s`, ~360 escrituras/día máx.; solo fuerza en el primer `429` del ciclo) para mantenerse holgadamente dentro del cupo gratuito
+- **Sistema operativo:** última imagen oficial `Canonical Ubuntu 24.04` (`aarch64`, no Minimal ni GPU)
 - **Red:** autodescubre una subnet pública existente (o crea `VCN + Internet Gateway + Route Table + Subnet pública` automáticamente si no existe)
-- **Idempotencia:** si ya existe una instancia `VM.Standard.A1.Flex` en la cuenta (`RUNNING`, `PROVISIONING`, `STARTING`, `STOPPING` o `STOPPED`), termina con éxito sin duplicar
+- **Idempotencia:** paginada con guardia anti-ciclos; si ya existe una instancia `VM.Standard.A1.Flex` (`RUNNING`, `PROVISIONING`, `STARTING`, `STOPPING`, `STOPPED`, `CREATING_IMAGE` o `MOVING`), termina con éxito sin duplicar (incluyendo verificación tras timeout de red o HTTP `5xx` en `launch_instance`)
 - **Modos (`--mode` / env `SCROLL_MODE`):** `cascade` (default), `primary-only` o `fallback-only`
 
 ## Blindaje de seguridad para repositorio público
