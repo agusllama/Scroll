@@ -14,10 +14,14 @@ import scroll
 from scroll import (
     BASE_WAIT_SECONDS,
     DEFAULT_CASCADE_TIERS,
-    DIRECT_LAUNCH_PROBE_EVERY,
+    DIRECT_PROBE_429_COOLDOWN_SECONDS,
+    DIRECT_PROBE_AD_COOLDOWN_SECONDS,
+    DIRECT_PROBE_INITIAL_WARMUP_SECONDS,
+    DIRECT_PROBE_MIN_GLOBAL_GAP_SECONDS,
     INITIAL_RATE_LIMIT_WAIT_SECONDS,
     MAX_ADAPTIVE_WAIT_SECONDS,
     MAX_RATE_LIMIT_WAIT_SECONDS,
+    MIN_WAIT_SECONDS,
     PACE_RECOVERY_STREAK,
     STATUS_PUBLISH_INTERVAL_SECONDS,
     apply_rate_limit_backoff,
@@ -244,30 +248,31 @@ class TestScrollSecurityAndLogic(unittest.TestCase):
     def test_compute_sleep_seconds_avoids_top_of_hour(self):
         fake_rng = MagicMock()
         fake_rng.randint.side_effect = [0, 5]
-        # 23:59:50 + 18s -> 00:00:08 -> pushed past :00:45 + 5 = :00:50 (+42s => 60s)
+        # 23:59:50 + 12s -> 00:00:02 -> pushed past :00:45 + 5 = :00:50 (+48s => 60s)
         now_near = datetime(2026, 12, 27, 23, 59, 50, tzinfo=timezone.utc)
-        wait_avoided = compute_sleep_seconds(18, now_utc=now_near, rng=fake_rng)
+        wait_avoided = compute_sleep_seconds(12, now_utc=now_near, rng=fake_rng)
         self.assertEqual(wait_avoided, 60)
 
         fake_rng2 = MagicMock()
         fake_rng2.randint.return_value = 0
         now_mid = datetime(2026, 12, 27, 12, 30, 0, tzinfo=timezone.utc)
-        self.assertEqual(compute_sleep_seconds(18, now_utc=now_mid, rng=fake_rng2), 18)
+        self.assertEqual(compute_sleep_seconds(12, now_utc=now_mid, rng=fake_rng2), 12)
+        self.assertEqual(compute_sleep_seconds(1, now_utc=now_mid, rng=fake_rng2), MIN_WAIT_SECONDS)
 
-        # 23:59:41 + 18s -> 23:59:59 -> pushed past :00:45 + 3 = :00:48 (+49s => 67s)
+        # 23:59:47 + 12s -> 23:59:59 -> pushed past :00:45 + 3 = :00:48 (+49s => 61s)
         fake_rng3 = MagicMock()
         fake_rng3.randint.side_effect = [0, 3]
-        now_edge = datetime(2026, 12, 27, 23, 59, 41, tzinfo=timezone.utc)
-        self.assertEqual(compute_sleep_seconds(18, now_utc=now_edge, rng=fake_rng3), 67)
+        now_edge = datetime(2026, 12, 27, 23, 59, 47, tzinfo=timezone.utc)
+        self.assertEqual(compute_sleep_seconds(12, now_utc=now_edge, rng=fake_rng3), 61)
 
     def test_aimd_backoff_and_recovery(self):
         fake_rng = MagicMock()
         fake_rng.randint.return_value = 7
         peak_utc = datetime(2026, 12, 27, 5, 0, 24, tzinfo=timezone.utc)
         new_base, pause_s, next_rl = apply_rate_limit_backoff(
-            18, INITIAL_RATE_LIMIT_WAIT_SECONDS, now_utc=peak_utc, rng=fake_rng
+            12, INITIAL_RATE_LIMIT_WAIT_SECONDS, now_utc=peak_utc, rng=fake_rng
         )
-        self.assertEqual(new_base, 23)
+        self.assertEqual(new_base, 17)
         self.assertEqual(pause_s, INITIAL_RATE_LIMIT_WAIT_SECONDS + 7)
         self.assertEqual(next_rl, INITIAL_RATE_LIMIT_WAIT_SECONDS + 45)
 
@@ -290,35 +295,32 @@ class TestScrollSecurityAndLogic(unittest.TestCase):
         self.assertEqual((b2, st2), (BASE_WAIT_SECONDS + 3, 0))
 
     def test_should_run_direct_probe_and_rotation(self):
-        self.assertTrue(should_run_direct_probe("direct", 1, 0, 60))
-        self.assertFalse(should_run_direct_probe("capacity-report", DIRECT_LAUNCH_PROBE_EVERY, 100, BASE_WAIT_SECONDS))
-        self.assertTrue(should_run_direct_probe("hybrid", DIRECT_LAUNCH_PROBE_EVERY, 5, BASE_WAIT_SECONDS))
-        self.assertFalse(should_run_direct_probe("hybrid", DIRECT_LAUNCH_PROBE_EVERY, 4, BASE_WAIT_SECONDS))
-        self.assertFalse(should_run_direct_probe("hybrid", DIRECT_LAUNCH_PROBE_EVERY, 10, BASE_WAIT_SECONDS + 11))
+        # direct always True, capacity-report always False
+        self.assertTrue(should_run_direct_probe("direct", "AD-1", 0.0, False, 999.0, 0.0, 60))
+        self.assertFalse(should_run_direct_probe("capacity-report", "AD-1", 1000.0, True, 0.0, None, BASE_WAIT_SECONDS))
 
-        # Coprimo con 3 ADs -> visita AD-1, AD-2 y AD-3 de forma uniforme
-        ads_hit = {(DIRECT_LAUNCH_PROBE_EVERY * k - 1) % 3 for k in range(1, 4)}
-        self.assertEqual(ads_hit, {0, 1, 2})
-
-        p0 = select_direct_probe_tiers(DEFAULT_CASCADE_TIERS, 0)
-        p1 = select_direct_probe_tiers(DEFAULT_CASCADE_TIERS, 1)
-        p2 = select_direct_probe_tiers(DEFAULT_CASCADE_TIERS, 2)
-        self.assertEqual([t.name for t in p0], ["2c-12g", "1c-6g"])
-        self.assertEqual([t.name for t in p1], ["2c-12g", "1c-4g"])
-        self.assertEqual([t.name for t in p2], ["2c-12g", "1c-6g"])
-
-        # With 2 active ADs (gcd(2, 2) > 1), complete one pass per fallback tier
-        two_ad_seq = [
-            select_direct_probe_tiers(DEFAULT_CASCADE_TIERS, i, active_ad_count=2)[1].name
-            for i in range(4)
-        ]
-        self.assertEqual(two_ad_seq, ["1c-6g", "1c-6g", "1c-4g", "1c-4g"])
-
-        # <= 2 tiers returns all tiers unchanged
-        self.assertEqual(
-            [t.name for t in select_direct_probe_tiers(DEFAULT_CASCADE_TIERS[:2], 5, active_ad_count=2)],
-            ["2c-12g", "1c-6g"],
+        # hybrid guards: ad checked by capacity, pace <= BASE+10, ad cooldown, global gap
+        self.assertTrue(should_run_direct_probe("hybrid", "AD-1", 60.0, True, 60.0, None, BASE_WAIT_SECONDS))
+        self.assertFalse(should_run_direct_probe("hybrid", "AD-1", 60.0, False, 60.0, None, BASE_WAIT_SECONDS))
+        self.assertFalse(should_run_direct_probe("hybrid", "AD-1", 59.9, True, 60.0, None, BASE_WAIT_SECONDS))
+        self.assertFalse(should_run_direct_probe("hybrid", "AD-1", 200.0, True, 60.0, 50.0, BASE_WAIT_SECONDS))
+        self.assertTrue(
+            should_run_direct_probe(
+                "hybrid",
+                "AD-1",
+                50.0 + DIRECT_PROBE_MIN_GLOBAL_GAP_SECONDS,
+                True,
+                60.0,
+                50.0,
+                BASE_WAIT_SECONDS + 10,
+            )
         )
+        self.assertFalse(should_run_direct_probe("hybrid", "AD-1", 1000.0, True, 60.0, None, BASE_WAIT_SECONDS + 11))
+
+        # Single-shot rotation: 2c-12g -> 1c-6g -> 1c-4g -> 2c-12g
+        seq = [select_direct_probe_tiers(DEFAULT_CASCADE_TIERS, i) for i in range(4)]
+        self.assertEqual([[t.name for t in s] for s in seq], [["2c-12g"], ["1c-6g"], ["1c-4g"], ["2c-12g"]])
+        self.assertEqual(select_direct_probe_tiers([], 0), [])
 
     def test_find_existing_arm_instance_cycle_guard(self):
         client = MagicMock()
@@ -733,6 +735,13 @@ class TestScrollSecurityAndLogic(unittest.TestCase):
         )
         compute_client.launch_instance.return_value = SimpleNamespace(data=created_inst)
         pub_mock = MagicMock()
+        fake_now = [0.0]
+
+        def fake_monotonic():
+            return fake_now[0]
+
+        def fake_sleep(secs):
+            fake_now[0] += 15.0
 
         with patch.dict(os.environ, self._make_fake_bundle_env(), clear=False), \
              patch("scroll.build_oci_config", return_value={"tenancy": "ocid1.tenancy.oc1..faketenancy"}), \
@@ -743,14 +752,299 @@ class TestScrollSecurityAndLogic(unittest.TestCase):
              patch("scroll.ensure_public_subnet", return_value="ocid1.subnet.1"), \
              patch("scroll.StatusPublisher", return_value=pub_mock), \
              patch("scroll.send_webhook_notification") as webhook_mock, \
-             patch("scroll.time.sleep"):
+             patch("scroll.time.monotonic", side_effect=fake_monotonic), \
+             patch("scroll.time.sleep", side_effect=fake_sleep):
             rc = scroll.run(max_hours_override=0.1, mode="cascade", strategy="hybrid")
 
         self.assertEqual(rc, 0)
-        self.assertEqual(compute_client.create_compute_capacity_report.call_count, DIRECT_LAUNCH_PROBE_EVERY - 1)
+        # At t=0,15,30 (warmup <60s) AD-1,AD-2,AD-3 checked; at t=45 AD-1 still <60s; at t=60 AD-2 probed (1st single-shot)
+        self.assertEqual(compute_client.create_compute_capacity_report.call_count, 4)
         self.assertEqual(compute_client.launch_instance.call_count, 1)
+        self.assertEqual(
+            compute_client.launch_instance.call_args.args[0].availability_domain,
+            "abc:US-ASHBURN-AD-2",
+        )
         self.assertEqual(pub_mock.publish.call_args_list[-1].kwargs["state"], "FOUND")
         webhook_mock.assert_called_once()
+
+    def test_run_hybrid_direct_probe_429_decoupled_from_capacity_report(self):
+        identity_client = MagicMock()
+        identity_client.list_availability_domains.return_value = SimpleNamespace(
+            data=[
+                SimpleNamespace(name="abc:US-ASHBURN-AD-1"),
+                SimpleNamespace(name="abc:US-ASHBURN-AD-2"),
+                SimpleNamespace(name="abc:US-ASHBURN-AD-3"),
+            ]
+        )
+        oohc_rows = [
+            SimpleNamespace(
+                instance_shape_config=SimpleNamespace(ocpus=t.ocpus, memory_in_gbs=t.memory_in_gbs),
+                availability_status="OUT_OF_HOST_CAPACITY",
+            )
+            for t in DEFAULT_CASCADE_TIERS
+        ]
+        compute_client = MagicMock()
+        compute_client.list_instances.return_value = SimpleNamespace(data=[], has_next_page=False, next_page=None)
+        compute_client.create_compute_capacity_report.return_value = SimpleNamespace(
+            data=SimpleNamespace(shape_availabilities=oohc_rows)
+        )
+        # AD-3 probes first at t=60 and gets 429; must NOT slow down CapacityReport or sleep 60-75s,
+        # and must stay cooled down past 840s (14m normal cooldown) until 1560s (25m 429 cooldown).
+        compute_client.launch_instance.side_effect = oci.exceptions.ServiceError(
+            429, "TooManyRequests", {}, "Too many requests"
+        )
+        pub_mock = MagicMock()
+        fake_now = [0.0]
+        sleeps = []
+        probe_times = []
+
+        def fake_launch(*args, **kwargs):
+            probe_times.append((fake_now[0], args[0].availability_domain))
+            raise oci.exceptions.ServiceError(429, "TooManyRequests", {}, "Too many requests")
+
+        compute_client.launch_instance.side_effect = fake_launch
+
+        def fake_monotonic():
+            return fake_now[0]
+
+        def fake_sleep(secs):
+            sleeps.append(secs)
+            fake_now[0] += float(secs)
+
+        # Window = 1600s (~0.444h): checks AD-3 stays blocked at t=900..1559s and only unlocks >= 1560s
+        with patch.dict(os.environ, self._make_fake_bundle_env(), clear=False), \
+             patch("scroll.build_oci_config", return_value={"tenancy": "ocid1.tenancy.oc1..faketenancy"}), \
+             patch("oci.identity.IdentityClient", return_value=identity_client), \
+             patch("oci.core.ComputeClient", return_value=compute_client), \
+             patch("oci.core.VirtualNetworkClient", return_value=MagicMock()), \
+             patch("scroll.discover_ubuntu_arm_image", return_value=("ocid1.img.1", "Ubuntu-24.04")), \
+             patch("scroll.ensure_public_subnet", return_value="ocid1.subnet.1"), \
+             patch("scroll.StatusPublisher", return_value=pub_mock), \
+             patch("scroll.compute_sleep_seconds", return_value=12), \
+             patch("scroll.time.monotonic", side_effect=fake_monotonic), \
+             patch("scroll.time.sleep", side_effect=fake_sleep):
+            rc = scroll.run(max_hours_override=1600.0 / 3600.0, mode="cascade", strategy="hybrid")
+
+        self.assertEqual(rc, 0)
+        final_call = pub_mock.publish.call_args_list[-1].kwargs
+        self.assertEqual(final_call["pace_seconds"], BASE_WAIT_SECONDS)
+        # No 60-75s global pause happened; every sleep stayed at 12s (or final clipped remainder)
+        self.assertTrue(all(s <= BASE_WAIT_SECONDS for s in sleeps), f"Unexpected long sleep: {sleeps}")
+        self.assertEqual(probe_times[0], (60.0, "abc:US-ASHBURN-AD-3"))
+        ad3_times = [t for t, ad in probe_times if ad == "abc:US-ASHBURN-AD-3"]
+        self.assertGreaterEqual(len(ad3_times), 2, f"Expected AD-3 to unlock after 25m: {probe_times}")
+        self.assertGreaterEqual(ad3_times[1] - ad3_times[0], DIRECT_PROBE_429_COOLDOWN_SECONDS)
+        self.assertGreater(compute_client.create_compute_capacity_report.call_count, 100)
+
+    def test_run_hybrid_direct_probe_oohc_does_not_reset_capacity_report_rate_limit(self):
+        identity_client = MagicMock()
+        identity_client.list_availability_domains.return_value = SimpleNamespace(
+            data=[SimpleNamespace(name="abc:US-ASHBURN-AD-1")]
+        )
+        oohc_rows = [
+            SimpleNamespace(
+                instance_shape_config=SimpleNamespace(ocpus=t.ocpus, memory_in_gbs=t.memory_in_gbs),
+                availability_status="OUT_OF_HOST_CAPACITY",
+            )
+            for t in DEFAULT_CASCADE_TIERS
+        ]
+        # #1: CapacityReport 429 (rate_limit_wait 60->105, pace 12->22, sleep 60..75s -> past 60s warmup!)
+        # #2: hybrid direct probe fires -> returns OOHC (MUST NOT reset rate_limit_wait back to 60s!)
+        # #3: CapacityReport 429 (MUST pause 105..120s, proving state stayed decoupled!)
+        compute_client = MagicMock()
+        compute_client.list_instances.return_value = SimpleNamespace(data=[], has_next_page=False, next_page=None)
+        compute_client.create_compute_capacity_report.side_effect = [
+            oci.exceptions.ServiceError(429, "TooManyRequests", {}, "cap 429 #1"),
+            oci.exceptions.ServiceError(429, "TooManyRequests", {}, "cap 429 #2"),
+        ]
+        compute_client.launch_instance.side_effect = oci.exceptions.ServiceError(
+            500, "OutOfHostCapacity", {}, "Out of host capacity."
+        )
+        pub_mock = MagicMock()
+        fake_now = [0.0]
+        sleeps = []
+
+        def fake_monotonic():
+            return fake_now[0]
+
+        def fake_sleep(secs):
+            sleeps.append(secs)
+            fake_now[0] += 70.0
+
+        with patch.dict(os.environ, self._make_fake_bundle_env(), clear=False), \
+             patch("scroll.build_oci_config", return_value={"tenancy": "ocid1.tenancy.oc1..faketenancy"}), \
+             patch("oci.identity.IdentityClient", return_value=identity_client), \
+             patch("oci.core.ComputeClient", return_value=compute_client), \
+             patch("oci.core.VirtualNetworkClient", return_value=MagicMock()), \
+             patch("scroll.discover_ubuntu_arm_image", return_value=("ocid1.img.1", "Ubuntu-24.04")), \
+             patch("scroll.ensure_public_subnet", return_value="ocid1.subnet.1"), \
+             patch("scroll.StatusPublisher", return_value=pub_mock), \
+             patch("scroll.time.monotonic", side_effect=fake_monotonic), \
+             patch("scroll.time.sleep", side_effect=fake_sleep):
+            # Force AD-1 to be marked capacity-checked first by running 1 OOHC before #1 429
+            compute_client.create_compute_capacity_report.side_effect = [
+                SimpleNamespace(data=SimpleNamespace(shape_availabilities=oohc_rows)),
+                oci.exceptions.ServiceError(429, "TooManyRequests", {}, "cap 429 #1"),
+                oci.exceptions.ServiceError(429, "TooManyRequests", {}, "cap 429 #2"),
+            ]
+            # 0.2h = 720s -> #1 OOHC (t=0), #2 cap 429 (t=70, pause 60..75), #3 probe OOHC (t=140), #4 cap 429 (t=210, pause 105..120)
+            rc = scroll.run(max_hours_override=0.2, mode="cascade", strategy="hybrid")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(compute_client.launch_instance.call_count, 1)
+        self.assertLessEqual(sleeps[1], INITIAL_RATE_LIMIT_WAIT_SECONDS + 15)
+        self.assertGreaterEqual(sleeps[3], INITIAL_RATE_LIMIT_WAIT_SECONDS + 45)
+
+    def test_run_hybrid_available_launch_429_applies_global_backoff_and_ad_cooldown(self):
+        identity_client = MagicMock()
+        identity_client.list_availability_domains.return_value = SimpleNamespace(
+            data=[SimpleNamespace(name="abc:US-ASHBURN-AD-1")]
+        )
+        avail_rows = [
+            SimpleNamespace(
+                instance_shape_config=SimpleNamespace(ocpus=t.ocpus, memory_in_gbs=t.memory_in_gbs),
+                availability_status="AVAILABLE",
+            )
+            for t in DEFAULT_CASCADE_TIERS
+        ]
+        compute_client = MagicMock()
+        compute_client.list_instances.return_value = SimpleNamespace(data=[], has_next_page=False, next_page=None)
+        compute_client.create_compute_capacity_report.return_value = SimpleNamespace(
+            data=SimpleNamespace(shape_availabilities=avail_rows)
+        )
+        compute_client.launch_instance.side_effect = oci.exceptions.ServiceError(
+            429, "TooManyRequests", {}, "launch 429"
+        )
+        pub_mock = MagicMock()
+        fake_now = [0.0]
+        sleeps = []
+
+        def fake_monotonic():
+            return fake_now[0]
+
+        def fake_sleep(secs):
+            sleeps.append(secs)
+            fake_now[0] += float(secs)
+
+        with patch.dict(os.environ, self._make_fake_bundle_env(), clear=False), \
+             patch("scroll.build_oci_config", return_value={"tenancy": "ocid1.tenancy.oc1..faketenancy"}), \
+             patch("oci.identity.IdentityClient", return_value=identity_client), \
+             patch("oci.core.ComputeClient", return_value=compute_client), \
+             patch("oci.core.VirtualNetworkClient", return_value=MagicMock()), \
+             patch("scroll.discover_ubuntu_arm_image", return_value=("ocid1.img.1", "Ubuntu-24.04")), \
+             patch("scroll.ensure_public_subnet", return_value="ocid1.subnet.1"), \
+             patch("scroll.StatusPublisher", return_value=pub_mock), \
+             patch("scroll.time.monotonic", side_effect=fake_monotonic), \
+             patch("scroll.time.sleep", side_effect=fake_sleep):
+            rc = scroll.run(max_hours_override=0.05, mode="cascade", strategy="hybrid")
+
+        self.assertEqual(rc, 0)
+        # First launch 429 must trigger global backoff (60..75s pause and pace > BASE_WAIT_SECONDS)
+        self.assertGreaterEqual(sleeps[0], INITIAL_RATE_LIMIT_WAIT_SECONDS)
+        self.assertGreater(pub_mock.publish.call_args_list[-1].kwargs["pace_seconds"], BASE_WAIT_SECONDS)
+
+    def test_run_hybrid_direct_probe_limit_exceeded_rotates_and_stops_on_last_tier(self):
+        identity_client = MagicMock()
+        identity_client.list_availability_domains.return_value = SimpleNamespace(
+            data=[SimpleNamespace(name="abc:US-ASHBURN-AD-1")]
+        )
+        oohc_rows = [
+            SimpleNamespace(
+                instance_shape_config=SimpleNamespace(ocpus=t.ocpus, memory_in_gbs=t.memory_in_gbs),
+                availability_status="OUT_OF_HOST_CAPACITY",
+            )
+            for t in DEFAULT_CASCADE_TIERS
+        ]
+        limit_err = oci.exceptions.ServiceError(400, "LimitExceeded", {}, "Boot volume limit")
+        compute_client = MagicMock()
+        compute_client.list_instances.return_value = SimpleNamespace(data=[], has_next_page=False, next_page=None)
+        compute_client.create_compute_capacity_report.return_value = SimpleNamespace(
+            data=SimpleNamespace(shape_availabilities=oohc_rows)
+        )
+        compute_client.launch_instance.side_effect = [limit_err, limit_err, limit_err]
+        pub_mock = MagicMock()
+        fake_now = [0.0]
+
+        def fake_monotonic():
+            return fake_now[0]
+
+        def fake_sleep(secs):
+            fake_now[0] += DIRECT_PROBE_AD_COOLDOWN_SECONDS
+
+        with patch.dict(os.environ, self._make_fake_bundle_env(), clear=False), \
+             patch("scroll.build_oci_config", return_value={"tenancy": "ocid1.tenancy.oc1..faketenancy"}), \
+             patch("oci.identity.IdentityClient", return_value=identity_client), \
+             patch("oci.core.ComputeClient", return_value=compute_client), \
+             patch("oci.core.VirtualNetworkClient", return_value=MagicMock()), \
+             patch("scroll.discover_ubuntu_arm_image", return_value=("ocid1.img.1", "Ubuntu-24.04")), \
+             patch("scroll.ensure_public_subnet", return_value="ocid1.subnet.1"), \
+             patch("scroll.StatusPublisher", return_value=pub_mock), \
+             patch("scroll.time.monotonic", side_effect=fake_monotonic), \
+             patch("scroll.time.sleep", side_effect=fake_sleep):
+            rc = scroll.run(max_hours_override=2.0, mode="cascade", strategy="hybrid")
+
+        # 2c-12g (continue) -> 1c-6g (continue) -> 1c-4g (last eligible tier -> ERROR exit 1)
+        self.assertEqual(rc, 1)
+        mem_seq = [c.args[0].shape_config.memory_in_gbs for c in compute_client.launch_instance.call_args_list]
+        self.assertEqual(mem_seq, [12.0, 6.0, 4.0])
+        self.assertEqual(pub_mock.publish.call_args_list[-1].kwargs["state"], "ERROR")
+
+    def test_run_hybrid_direct_probe_rotates_single_tier_per_ad_with_cooldown(self):
+        identity_client = MagicMock()
+        identity_client.list_availability_domains.return_value = SimpleNamespace(
+            data=[SimpleNamespace(name="abc:US-ASHBURN-AD-1")]
+        )
+        oohc_rows = [
+            SimpleNamespace(
+                instance_shape_config=SimpleNamespace(ocpus=t.ocpus, memory_in_gbs=t.memory_in_gbs),
+                availability_status="OUT_OF_HOST_CAPACITY",
+            )
+            for t in DEFAULT_CASCADE_TIERS
+        ]
+        oohc_err = oci.exceptions.ServiceError(500, "OutOfHostCapacity", {}, "Out of host capacity.")
+        created_inst = SimpleNamespace(
+            id="ocid1.instance.oc1.iad.thirdtier",
+            availability_domain="abc:US-ASHBURN-AD-1",
+        )
+        compute_client = MagicMock()
+        compute_client.list_instances.return_value = SimpleNamespace(data=[], has_next_page=False, next_page=None)
+        compute_client.create_compute_capacity_report.return_value = SimpleNamespace(
+            data=SimpleNamespace(shape_availabilities=oohc_rows)
+        )
+        compute_client.launch_instance.side_effect = [
+            oohc_err,
+            oohc_err,
+            SimpleNamespace(data=created_inst),
+        ]
+        pub_mock = MagicMock()
+        fake_now = [0.0]
+
+        def fake_monotonic():
+            return fake_now[0]
+
+        def fake_sleep(secs):
+            fake_now[0] += DIRECT_PROBE_AD_COOLDOWN_SECONDS / 2.0
+
+        with patch.dict(os.environ, self._make_fake_bundle_env(), clear=False), \
+             patch("scroll.build_oci_config", return_value={"tenancy": "ocid1.tenancy.oc1..faketenancy"}), \
+             patch("oci.identity.IdentityClient", return_value=identity_client), \
+             patch("oci.core.ComputeClient", return_value=compute_client), \
+             patch("oci.core.VirtualNetworkClient", return_value=MagicMock()), \
+             patch("scroll.discover_ubuntu_arm_image", return_value=("ocid1.img.1", "Ubuntu-24.04")), \
+             patch("scroll.ensure_public_subnet", return_value="ocid1.subnet.1"), \
+             patch("scroll.StatusPublisher", return_value=pub_mock), \
+             patch("scroll.send_webhook_notification"), \
+             patch("scroll.time.monotonic", side_effect=fake_monotonic), \
+             patch("scroll.time.sleep", side_effect=fake_sleep):
+            rc = scroll.run(max_hours_override=1.0, mode="cascade", strategy="hybrid")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(compute_client.launch_instance.call_count, 3)
+        mem_seq = [
+            c.args[0].shape_config.memory_in_gbs
+            for c in compute_client.launch_instance.call_args_list
+        ]
+        self.assertEqual(mem_seq, [12.0, 6.0, 4.0])
 
     def test_run_round2_ad_removal_does_not_skip_next_ad(self):
         identity_client = MagicMock()
@@ -868,34 +1162,32 @@ class TestScrollSecurityAndLogic(unittest.TestCase):
             )
             for t in DEFAULT_CASCADE_TIERS
         ]
-        # Attempt 1: 429 with "out of capacity" msg (must count as 429, pace 18 -> 28, clean=0, rec=0)
-        # Attempts 2..6: 5 OOHC reports -> Attempt 7 fires direct probe (OOHC)
-        # Attempts 8..13: 6 OOHC reports -> Attempt 14 fires direct probe (OOHC)
-        # Attempts 15..16: 2 OOHC reports -> recovery triggers on #16 (pace 28 -> 23, rec=0, clean=15)
-        # Attempts 17..20: 4 OOHC reports -> Attempt 21 MUST still fire direct probe despite rec reset!
+        # Attempt 1: CapacityReport 429 with "out of capacity" msg (must count as 429, pace 12 -> 22, rec=0)
+        # Attempts 2..21: 20 OOHC reports -> recovery triggers on #21 (pace 22 -> 17, rec=0)
+        # Attempt 22 (past warmup 60s, pace=17 <= 22): fires single-shot direct probe and wins!
         reports = [
             oci.exceptions.ServiceError(429, "TooManyRequests", {}, "Out of capacity.")
         ] + [
             SimpleNamespace(data=SimpleNamespace(shape_availabilities=oohc_rows))
-            for _ in range(17)
+            for _ in range(20)
         ]
         compute_client = MagicMock()
         compute_client.list_instances.return_value = SimpleNamespace(data=[], has_next_page=False, next_page=None)
         compute_client.create_compute_capacity_report.side_effect = reports
-        oohc_err = oci.exceptions.ServiceError(500, "OutOfHostCapacity", {}, "Out of host capacity.")
         created_inst = SimpleNamespace(
             id="ocid1.instance.oc1.iad.afterrecovery",
             availability_domain="abc:US-ASHBURN-AD-1",
         )
-        # Probe #7 (2 tiers OOHC), Probe #14 (2 tiers OOHC), Probe #21 (tier 1 wins!)
-        compute_client.launch_instance.side_effect = [
-            oohc_err,
-            oohc_err,
-            oohc_err,
-            oohc_err,
-            SimpleNamespace(data=created_inst),
-        ]
+        compute_client.launch_instance.return_value = SimpleNamespace(data=created_inst)
         pub_mock = MagicMock()
+        fake_now = [0.0]
+
+        def fake_monotonic():
+            return fake_now[0]
+
+        def fake_sleep(secs):
+            # Advance only 2s per OOHC so t=60 warmup is reached right at attempt #22
+            fake_now[0] += 20.0 if len(reports) == 21 and fake_now[0] == 0.0 else 2.0
 
         with patch.dict(os.environ, self._make_fake_bundle_env(), clear=False), \
              patch("scroll.build_oci_config", return_value={"tenancy": "ocid1.tenancy.oc1..faketenancy"}), \
@@ -906,13 +1198,14 @@ class TestScrollSecurityAndLogic(unittest.TestCase):
              patch("scroll.ensure_public_subnet", return_value="ocid1.subnet.1"), \
              patch("scroll.StatusPublisher", return_value=pub_mock), \
              patch("scroll.send_webhook_notification"), \
-             patch("scroll.time.sleep"):
+             patch("scroll.time.monotonic", side_effect=fake_monotonic), \
+             patch("scroll.time.sleep", side_effect=fake_sleep):
             rc = scroll.run(max_hours_override=0.1, mode="cascade", strategy="hybrid")
 
         self.assertEqual(rc, 0)
         found_call = pub_mock.publish.call_args_list[-1].kwargs
         self.assertEqual(found_call["rate_limits_429"], 1)
-        self.assertEqual(found_call["run_attempts"], 21)
+        self.assertEqual(found_call["run_attempts"], 22)
         self.assertEqual(found_call["pace_seconds"], BASE_WAIT_SECONDS + 5)
 
     def test_run_limit_exceeded_transient_lookup_retries_instead_of_crashing(self):
@@ -1018,6 +1311,13 @@ class TestScrollSecurityAndLogic(unittest.TestCase):
         )
         compute_client.launch_instance.return_value = SimpleNamespace(data=created_inst)
         pub_mock = MagicMock()
+        fake_now = [0.0]
+
+        def fake_monotonic():
+            return fake_now[0]
+
+        def fake_sleep(secs):
+            fake_now[0] += 60.0
 
         with patch.dict(os.environ, self._make_fake_bundle_env(), clear=False), \
              patch("scroll.build_oci_config", return_value={"tenancy": "ocid1.tenancy.oc1..faketenancy"}), \
@@ -1028,7 +1328,8 @@ class TestScrollSecurityAndLogic(unittest.TestCase):
              patch("scroll.ensure_public_subnet", return_value="ocid1.subnet.1"), \
              patch("scroll.StatusPublisher", return_value=pub_mock), \
              patch("scroll.send_webhook_notification"), \
-             patch("scroll.time.sleep"):
+             patch("scroll.time.monotonic", side_effect=fake_monotonic), \
+             patch("scroll.time.sleep", side_effect=fake_sleep):
             rc = scroll.run(max_hours_override=0.1, mode="cascade", strategy="hybrid")
 
         self.assertEqual(rc, 0)

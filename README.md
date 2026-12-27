@@ -8,8 +8,8 @@ Provisionador automático, idempotente y blindado para repositorio público de G
 - **Prioridad 1 (`2c-12g`):** `2 OCPUs` / `12 GB RAM` / `200 GB` Boot Volume (`10 VPU`)
 - **Fallback 1 (`1c-6g`):** `1 OCPU` / `6 GB RAM` / `100 GB` Boot Volume (`10 VPU`)
 - **Fallback 2 (`1c-4g`):** `1 OCPU` / `4 GB RAM` / `50 GB` Boot Volume (`10 VPU`) para tolerar fragmentación de RAM o disco parcial
-- **Estrategia de sondeo (`--strategy` / env `SCROLL_STRATEGY`):** `hybrid` (default: `CapacityReport` multi-tier + sonda directa con `launch_instance` cada 7 ciclos cuando `clean_streak >= 5` y ritmo `<= 28s`, rotando ADs y omitiendo tiers `HARDWARE_NOT_SUPPORTED`), `capacity-report` o `direct`
-- **Ritmo adaptativo AIMD:** base `~18s` (con jitter), desvío automático del pico global `:59:58–:00:44` UTC, penalización suave ante `429` en `:00/:01` y recuperación gradual tras racha limpia
+- **Estrategia de sondeo (`--strategy` / env `SCROLL_STRATEGY`):** `hybrid` (default: `CapacityReport` multi-tier + sondas directas `launch_instance` de **1 solo disparo por AD** con cooldown de `14 min`/AD, gap global de `3 min` y warmup de `60s`, desacopladas del ritmo de `CapacityReport` y omitiendo tiers `HARDWARE_NOT_SUPPORTED`), `capacity-report` o `direct`
+- **Ritmo adaptativo AIMD:** base `~12s` (mín. `9s`, con jitter), desvío automático del pico global `:59:58–:00:44` UTC, penalización suave ante `429` en `:00/:01` y recuperación gradual (`-5s` cada `20` intentos limpios); un `429` en sonda directa `hybrid` solo pone cooldown de `25 min` a ese AD sin frenar `CapacityReport`
 - **Telemetría KV eficiente:** publicación al Cloudflare Worker limitada por tiempo (cada `240s`, ~360 escrituras/día máx.; solo fuerza en el primer `429` del ciclo) para mantenerse holgadamente dentro del cupo gratuito
 - **Sistema operativo:** última imagen oficial `Canonical Ubuntu 24.04` (`aarch64`, no Minimal ni GPU)
 - **Red:** autodescubre una subnet pública existente (o crea `VCN + Internet Gateway + Route Table + Subnet pública` automáticamente si no existe)

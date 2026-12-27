@@ -18,7 +18,6 @@ import argparse
 import base64
 from dataclasses import dataclass
 import json
-import math
 import os
 import random
 import re
@@ -75,18 +74,21 @@ VALID_MODES = ("cascade", "primary-only", "fallback-only")
 VALID_STRATEGIES = ("hybrid", "capacity-report", "direct")
 
 MAX_WINDOW_HOURS = 5.5
-BASE_WAIT_SECONDS = 18
-MIN_WAIT_SECONDS = 14
-MAX_ADAPTIVE_WAIT_SECONDS = 65
-JITTER_MIN = -3
-JITTER_MAX = 4
+BASE_WAIT_SECONDS = 12
+MIN_WAIT_SECONDS = 9
+MAX_ADAPTIVE_WAIT_SECONDS = 60
+JITTER_MIN = -2
+JITTER_MAX = 3
 INITIAL_RATE_LIMIT_WAIT_SECONDS = 60
 MAX_RATE_LIMIT_WAIT_SECONDS = 240
 RATE_LIMIT_STEP_SECONDS = 45
-PACE_RECOVERY_STREAK = 15
+PACE_RECOVERY_STREAK = 20
 PACE_RECOVERY_STEP_SECONDS = 5
 TOP_OF_HOUR_AVOID_UNTIL_SECOND = 45
-DIRECT_LAUNCH_PROBE_EVERY = 7
+DIRECT_PROBE_AD_COOLDOWN_SECONDS = 840.0
+DIRECT_PROBE_429_COOLDOWN_SECONDS = 1500.0
+DIRECT_PROBE_INITIAL_WARMUP_SECONDS = 60.0
+DIRECT_PROBE_MIN_GLOBAL_GAP_SECONDS = 180.0
 DIRECT_PROBE_INTER_TIER_DELAY_SECONDS = 1.0
 STATUS_PUBLISH_INTERVAL_SECONDS = 240.0
 COMPUTE_CLIENT_TIMEOUT = (10.0, 45.0)
@@ -583,36 +585,39 @@ def maybe_recover_pace(current_base_wait: int, clean_streak: int) -> tuple[int, 
 
 
 def should_run_direct_probe(
-    strategy: str, attempts: int, clean_streak: int, current_base_wait: int
+    strategy: str,
+    ad_name: str,
+    now_mono: float,
+    ad_checked_by_capacity: bool,
+    ad_next_allowed_mono: float,
+    last_global_probe_mono: float | None,
+    current_base_wait: int,
 ) -> bool:
-    """Decide si este ciclo ejecuta sonda directa con launch_instance."""
+    """Decide si este ciclo ejecuta sonda directa con launch_instance respetando cooldowns por AD."""
     if strategy == "direct":
         return True
     if strategy == "capacity-report":
         return False
     return (
-        attempts > 0
-        and (attempts % DIRECT_LAUNCH_PROBE_EVERY == 0)
-        and clean_streak >= 5
+        bool(ad_name)
+        and ad_checked_by_capacity
         and current_base_wait <= (BASE_WAIT_SECONDS + 10)
+        and now_mono >= ad_next_allowed_mono
+        and (
+            last_global_probe_mono is None
+            or (now_mono - last_global_probe_mono) >= DIRECT_PROBE_MIN_GLOBAL_GAP_SECONDS
+        )
     )
 
 
 def select_direct_probe_tiers(
     tiers: tuple[TierSpec, ...] | list[TierSpec],
     probe_index: int,
-    active_ad_count: int = 1,
 ) -> list[TierSpec]:
-    """En sondas directas con >=3 tiers, prueba el primario y alterna los fallbacks (máx. 2 llamadas)."""
-    if len(tiers) <= 2:
-        return list(tiers)
-    num_fallbacks = len(tiers) - 1
-    if active_ad_count > 1 and math.gcd(active_ad_count, num_fallbacks) > 1:
-        step_idx = probe_index // active_ad_count
-    else:
-        step_idx = probe_index
-    fallback_idx = 1 + (step_idx % num_fallbacks)
-    return [tiers[0], tiers[fallback_idx]]
+    """En modo hybrid dispara 1 solo tier por sonda rotando los tiers elegibles (evita 429)."""
+    if not tiers:
+        return []
+    return [tiers[probe_index % len(tiers)]]
 
 
 def select_launch_candidates(
@@ -868,18 +873,23 @@ def run(
         log("Modo --check-only completado sin lanzar instancia.", "OK")
         return 0
 
-    # 3. Bucle de búsqueda rotando ADs con estrategia híbrida, evasión :00 UTC y control AIMD
-    deadline = time.monotonic() + (effective_hours * 3600.0)
+    # 3. Bucle de búsqueda rotando ADs con CapacityReport (12s) y sondas directas desacopladas por AD
+    start_mono = time.monotonic()
+    deadline = start_mono + (effective_hours * 3600.0)
     active_ads = list(ads)
     unsupported_tiers_by_ad: dict[str, set[str]] = {}
+    capacity_checked_ads: set[str] = set()
+    probe_next_allowed_by_ad: dict[str, float] = {
+        ad: start_mono + DIRECT_PROBE_INITIAL_WARMUP_SECONDS for ad in active_ads
+    }
+    probe_count_by_ad: dict[str, int] = {ad: 0 for ad in active_ads}
+    last_global_probe_ts: float | None = None
     attempts = 0
     rate_limits_429 = 0
     ad_index = 0
     current_base_wait = BASE_WAIT_SECONDS
     rate_limit_wait = INITIAL_RATE_LIMIT_WAIT_SECONDS
-    clean_streak = 0
     recovery_streak = 0
-    direct_probe_count = 0
     last_ad_short = short_ad_name(active_ads[0])
 
     status_pub.publish(
@@ -961,7 +971,16 @@ def run(
         eligible_for_ad: list[TierSpec] = list(tiers)
 
         try:
-            if should_run_direct_probe(strategy, attempts, clean_streak, current_base_wait):
+            now_mono = time.monotonic()
+            if should_run_direct_probe(
+                strategy,
+                ad_name,
+                now_mono,
+                ad_name in capacity_checked_ads,
+                probe_next_allowed_by_ad.get(ad_name, 0.0),
+                last_global_probe_ts,
+                current_base_wait,
+            ):
                 unsup_set = unsupported_tiers_by_ad.get(ad_name, set())
                 eligible_for_ad = [t for t in tiers if t.name not in unsup_set]
                 if not eligible_for_ad:
@@ -974,14 +993,17 @@ def run(
                     continue
 
                 is_direct_probe = True
-                probe_tiers = (
-                    list(eligible_for_ad)
-                    if strategy == "direct"
-                    else select_direct_probe_tiers(
-                        eligible_for_ad, direct_probe_count, active_ad_count=len(active_ads)
-                    )
-                )
-                direct_probe_count += 1
+                if strategy == "direct":
+                    probe_tiers = list(eligible_for_ad)
+                    inter_tier_delay = DIRECT_PROBE_INTER_TIER_DELAY_SECONDS
+                else:
+                    ad_probe_idx = probe_count_by_ad.get(ad_name, 0)
+                    probe_tiers = select_direct_probe_tiers(eligible_for_ad, ad_probe_idx)
+                    probe_count_by_ad[ad_name] = ad_probe_idx + 1
+                    probe_next_allowed_by_ad[ad_name] = now_mono + DIRECT_PROBE_AD_COOLDOWN_SECONDS
+                    last_global_probe_ts = now_mono
+                    inter_tier_delay = 0.0
+
                 probe_desc = ", ".join(t.name for t in probe_tiers)
                 log(
                     f"Intento #{attempts} en {ad_short}: sonda directa [{probe_desc}]...",
@@ -998,12 +1020,13 @@ def run(
                     ssh_pub_key=ssh_pub_key,
                     candidates=probe_tiers,
                     attempts=attempts,
-                    inter_tier_delay_seconds=DIRECT_PROBE_INTER_TIER_DELAY_SECONDS,
+                    inter_tier_delay_seconds=inter_tier_delay,
                     deadline=deadline,
                 )
             else:
                 # Gate liviano de solo lectura por AD consultando todos los tiers en 1 llamada
                 status_by_tier = check_ad_capacity_cascade(compute_client, compartment_id, ad_name, tiers)
+                capacity_checked_ads.add(ad_name)
                 ad_unsup = unsupported_tiers_by_ad.setdefault(ad_name, set())
                 for t in tiers:
                     if status_by_tier.get(t.name) == "HARDWARE_NOT_SUPPORTED":
@@ -1024,7 +1047,6 @@ def run(
 
                 if not candidates:
                     rate_limit_wait = INITIAL_RATE_LIMIT_WAIT_SECONDS
-                    clean_streak += 1
                     recovery_streak += 1
                     current_base_wait, recovery_streak, recovered = maybe_recover_pace(
                         current_base_wait, recovery_streak
@@ -1133,36 +1155,63 @@ def run(
             # 429 tiene prioridad estricta sobre cualquier otro clasificador
             if is_rate_limit_error(exc):
                 rate_limits_429 += 1
-                clean_streak = 0
-                recovery_streak = 0
-                current_base_wait, pause_s, rate_limit_wait = apply_rate_limit_backoff(
-                    current_base_wait, rate_limit_wait
-                )
-                log(
-                    f"Intento #{attempts} en {ad_short}: 429 TooManyRequests. Pausa de {pause_s}s y ritmo ajustado a ~{current_base_wait}s.",
-                    "WARN",
-                )
-                # Forzar solo en el primer 429 del ciclo para cuidar el cupo diario de KV
-                _maybe_publish_searching(
-                    ad_short,
-                    f"429 TooManyRequests (ritmo ajustado a ~{current_base_wait}s)",
-                    rem_min,
-                    force=(rate_limits_429 == 1),
-                )
-                remaining_s = deadline - time.monotonic()
-                if remaining_s <= 0:
-                    break
-                time.sleep(min(pause_s, remaining_s))
+                if is_direct_probe and strategy == "hybrid":
+                    # Rate-limiter desacoplado: 429 en sonda directa solo enfría ese AD sin frenar CapacityReport
+                    rl_now = time.monotonic()
+                    probe_next_allowed_by_ad[ad_name] = rl_now + DIRECT_PROBE_429_COOLDOWN_SECONDS
+                    last_global_probe_ts = rl_now
+                    wait_s = compute_sleep_seconds(current_base_wait)
+                    cooldown_min = int(DIRECT_PROBE_429_COOLDOWN_SECONDS // 60)
+                    log(
+                        f"Intento #{attempts} en {ad_short}: 429 en sonda directa; "
+                        f"cooldown en {ad_short} por {cooldown_min} min "
+                        f"(CapacityReport mantiene ~{current_base_wait}s). Próximo en {wait_s}s.",
+                        "WARN",
+                    )
+                    _maybe_publish_searching(
+                        ad_short,
+                        f"429 en sonda directa {ad_short} (CapacityReport mantiene ~{current_base_wait}s)",
+                        rem_min,
+                        force=(rate_limits_429 == 1),
+                    )
+                    remaining_s = deadline - time.monotonic()
+                    if remaining_s <= 0:
+                        break
+                    time.sleep(min(wait_s, remaining_s))
+                else:
+                    recovery_streak = 0
+                    if attempted_launch_this_cycle:
+                        rl_now = time.monotonic()
+                        probe_next_allowed_by_ad[ad_name] = rl_now + DIRECT_PROBE_429_COOLDOWN_SECONDS
+                        last_global_probe_ts = rl_now
+                    current_base_wait, pause_s, rate_limit_wait = apply_rate_limit_backoff(
+                        current_base_wait, rate_limit_wait
+                    )
+                    log(
+                        f"Intento #{attempts} en {ad_short}: 429 TooManyRequests. Pausa de {pause_s}s y ritmo ajustado a ~{current_base_wait}s.",
+                        "WARN",
+                    )
+                    # Forzar solo en el primer 429 del ciclo para cuidar el cupo diario de KV
+                    _maybe_publish_searching(
+                        ad_short,
+                        f"429 TooManyRequests (ritmo ajustado a ~{current_base_wait}s)",
+                        rem_min,
+                        force=(rate_limits_429 == 1),
+                    )
+                    remaining_s = deadline - time.monotonic()
+                    if remaining_s <= 0:
+                        break
+                    time.sleep(min(pause_s, remaining_s))
 
             elif is_capacity_error(exc):
-                rate_limit_wait = INITIAL_RATE_LIMIT_WAIT_SECONDS
-                clean_streak += 1
-                recovery_streak += 1
-                current_base_wait, recovery_streak, recovered = maybe_recover_pace(
-                    current_base_wait, recovery_streak
-                )
-                if recovered:
-                    log(f"Ritmo recuperado gradualmente a ~{current_base_wait}s tras racha limpia.", "INFO")
+                if not (is_direct_probe and strategy == "hybrid"):
+                    rate_limit_wait = INITIAL_RATE_LIMIT_WAIT_SECONDS
+                    recovery_streak += 1
+                    current_base_wait, recovery_streak, recovered = maybe_recover_pace(
+                        current_base_wait, recovery_streak
+                    )
+                    if recovered:
+                        log(f"Ritmo recuperado gradualmente a ~{current_base_wait}s tras racha limpia.", "INFO")
                 wait_s = compute_sleep_seconds(current_base_wait)
                 origin_tag = "sonda directa" if is_direct_probe else "al lanzar"
                 log(
@@ -1225,9 +1274,10 @@ def run(
 
                 if is_direct_probe and eligible_for_ad and eligible_for_ad[-1] not in probe_tiers:
                     wait_s = compute_sleep_seconds(current_base_wait)
+                    cooldown_min = int(DIRECT_PROBE_AD_COOLDOWN_SECONDS // 60)
                     log(
                         f"Intento #{attempts} en {ad_short}: {code} en sonda parcial ({msg_raw}); "
-                        f"continuando para probar tier menor en próximo ciclo ({wait_s}s).",
+                        f"continuando ({ad_short} probará el siguiente tier tras cooldown de {cooldown_min} min; próximo intento en {wait_s}s).",
                         "WARN",
                     )
                     _maybe_publish_searching(
